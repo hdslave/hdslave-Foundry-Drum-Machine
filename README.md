@@ -1,5 +1,7 @@
 # hdslave Foundry
 
+> **Work in progress.**
+
 **A 16-voice 808 / 909 / 606 drum machine with TR-1000-style per-voice shaping as a CLAP plug-in for the Akai MPC Sample.**
 
 <table>
