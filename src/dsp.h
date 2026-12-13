@@ -223,6 +223,9 @@ struct Resonator
     void tune (float cycles) { c = r * cos2pi (cycles), s = r * sin2pi (cycles); }
     // The same for a low pitch (under about 1 kHz at 48 kHz: an angle under 0.13 a sample), by Taylor series to 1e-8:
     // a third of tune's cost, for the voices retuned every sample (the kick's glide and sigh, the toms' diodes).
+#ifdef FOUNDRY_NEON
+    [[gnu::always_inline]]
+#endif
     void tuneLow (float cycles)
     {
         if (cycles > 0.05f) // past about 2.4 kHz at 48 kHz the series' gain errs above 1: the full sine and cosine

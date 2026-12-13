@@ -258,6 +258,56 @@ int sp16NeonChecks()
         }
     }
     std::printf ("SP-16 NEON: 9 block sizes, %d changed\n", failures);
+    const int beforeEdits = failures;
+
+    // Reuse the hit setup, edit each range of circuit slots, and move
+    // the mix between strikes. Include both an active and a parked LFO.
+    Scenario edits {};
+    edits.rate = 44100.0;
+    edits.seconds = 0.4;
+    edits.values = { { "LT Color", 0.8 }, { "LT LFO Target", 2 }, { "LT LFO Depth", 0 }, { "CY Model", 0 },
+                     { "RS Model", 1 }, { "CH Model", 0 } };
+    for (unsigned i = 0; i < 18; ++i)
+    {
+        const uint64_t at = 733 * i;
+        auto change = [&] (const char* name, double value) { edits.events.push_back ({ at, Event::param, name, value }); };
+        if (i == 2) change ("LT Color Tone", 0.05);
+        if (i == 3) change ("LT Tone", -0.85);
+        if (i == 3) change ("RS O3 Decay", 0.95);
+        if (i == 4) change ("CH Detune", 0.9);
+        if (i == 5) change ("CP Tail Tone", 0.1);
+        if (i == 5) change ("CB Unison", 7);
+        if (i == 6) change ("SD Snappy Decay", 0.05);
+        if (i == 7) change ("BD Tone", 0.95);
+        if (i == 7) change ("MA Attack", 0.85);
+        if (i == 8) change ("LT LFO Depth", 0.7);
+        if (i == 9) change ("CH Model", 1);
+        if (i == 10) change ("CH Duck", 0.7);
+        if (i == 10) change ("CH Tune", -7);
+        if (i == 11) change ("Kit Decay", 0.65);
+        if (i == 12) change ("LT Flt Type", 1);
+        if (i == 12) change ("CH Tune", 12);
+        if (i == 13) change ("LT LFO Depth", 0);
+        if (i == 14) change ("LT Flt Type", 0);
+        if (i == 15) change ("Kit Decay", -0.3);
+        if (i == 16) change ("CL Tone", -0.9);
+        for (int voice : { 0, 1, 2, 3, 4, 7, 9, 10, 11, 12, 13, 15 })
+            edits.events.push_back ({ at, Event::noteOn, "", (double) padKey (voice), i % 2 ? 0.55 : 0.95 });
+        edits.events.push_back ({ at + 135, Event::param, "LT Pan", i % 2 ? -0.7 : 0.15 });
+        edits.events.push_back ({ at + 193, Event::param, "BD Level", i % 2 ? -12.0 : -3.0 });
+    }
+    // Captured from the SP-16 0.7.1-sp16.2 binary with the same FPSCR.
+    for (unsigned block : { 7, 37, 64 })
+    {
+        edits.block = block;
+        const uint64_t hash = render (edits);
+        if (hash != 0x5717ab6f6ecbc1d7ull)
+        {
+            std::fprintf (stderr, "SP-16 edits: block %u produced %016llx\n", block, (unsigned long long) hash);
+            ++failures;
+        }
+    }
+    std::printf ("SP-16 edits: 3 block sizes, %d changed\n", failures - beforeEdits);
     return failures;
 }
 #endif

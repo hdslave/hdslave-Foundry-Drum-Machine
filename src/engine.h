@@ -211,7 +211,16 @@ struct Engine
             return;
         const uint32_t v = (id - voiceIdBase) / voiceIdStride, off = (id - voiceIdBase) % voiceIdStride;
         if (off < V::count)
+        {
+#ifdef FOUNDRY_NEON
+            // Slots 0–7 and 8–10 are separate ranges in the saved format.
+            if (((off >= V::slot0 && off < V::bendType) || off >= V::slot8)
+                && std::memcmp (&voices[v].p[off], &value, sizeof value))
+                voices[v].cachedModel = -1;
+            voices[v].steadyControl = false;
+#endif
             voices[v].p[off] = value;
+        }
     }
 
     // The kit's controls into the effects and what the voices share. Each subgroup is worked out only when one of
@@ -432,7 +441,12 @@ struct Engine
             }
         }
         const float human = m[M::humanize];
-        float vel = std::pow (clampf (velocity, 0.0f, 1.0f), velCurveExponent[(int) m[M::velCurve]]);
+        const float exponent = velCurveExponent[(int) m[M::velCurve]];
+        float vel = clampf (velocity, 0.0f, 1.0f);
+#ifdef FOUNDRY_NEON
+        if (exponent != 1.0f)
+#endif
+            vel = std::pow (vel, exponent);
         const float accent = velocity * 127.0f >= m[M::accentVel] - 0.5f ? m[M::accent] : 0.0f;
         vel *= 1.0f - 0.25f * human * softer;
         const double ms = voice.p[V::nudge] + 8.0 * human * late;
@@ -568,9 +582,21 @@ struct Engine
         sh.lfoBeats = lfoBeats();
         duckEnv *= duckTick;
         sh.duck = duckEnv;
+#ifdef FOUNDRY_NEON
+        // A quiet tick has no active voices. fire() wakes it even
+        // when a note lands partway through the tick.
+        if (tickIdle)
+            return;
+#endif
         for (auto& v : voices)
             if (v.active)
+            {
+#ifdef FOUNDRY_NEON
+                if (sh.neon && v.steadyControl)
+                    continue;
+#endif
                 v.control (sh, false);
+            }
     }
 
     // --- Rendering ------------------------------------------------------------------------------------------------

@@ -82,6 +82,11 @@ struct Voice
     int index = 0;
     const VoiceSpec* spec = &voiceSpecs[0];
     Type type = Type::kick;
+#ifdef FOUNDRY_NEON
+    bool sameShape = false, steadyControl = false;
+#else
+    static constexpr bool sameShape = false;
+#endif
     float p[V::count] {};
     bool active = false, draining = false;
 
@@ -102,10 +107,11 @@ struct Voice
     float penv = 0.0f, pcoef = 0.0f, bendMul = 0.0f, ratio = 1.0f;
 #ifdef FOUNDRY_NEON
     float x[14] {}; // constants for the hit, through the metal envelope knee in x[13]
+    Svf f[5]; // the metal bank uses the most, f[0] through f[4]
 #else
     float x[16] {}; // the type's constants for the hit
-#endif
     Svf f[6];
+#endif
     float lp[2] {}, lpa[2] {};
     Noise noise, clickNoise; // clickNoise: the toms' Attack, apart so the rest's noise is the same without it
     float prevOsc = 0.0f;
@@ -165,7 +171,7 @@ struct Voice
     // envelope state and the oscillator increments still update every hit.
     float decayKnob = -1.0f, decayBase = 0.0f;
     float filterDecay = -1.0f;
-    float metalSpread = -1.0f;
+    float lastDecay = -1.0f, lastKitDecay = -1.0f;
 #endif
 
     float slot (int k) const { return p[slotId (k)]; }
@@ -290,6 +296,13 @@ struct Voice
             g0[i] = fresh ? g[i] : g1[i];
             g1[i] = g[i];
         }
+#ifdef FOUNDRY_NEON
+        // A parameter write invalidates this, and a strike always runs
+        // control. Finish the last gain ramp before parking a static tick.
+        steadyControl = sh.neon && !filterMode && p[V::duck] == 0.0f
+            && (target == lfoOff || p[V::lfoDepth] == 0.0f)
+            && (fresh || !std::memcmp (g0, g1, sizeof g0));
+#endif
     }
 
     // --- A hit ------------------------------------------------------------------------------------------------------
@@ -331,6 +344,11 @@ struct Voice
             decayBase = decaySeconds (1.0f);
         }
         const float decay = decayBase * decayMul * sh.kitDecay;
+        // Engine::set invalidates the model on any circuit knob change.
+        // Cache only coefficients left intact by render, retune and clearState.
+        sameShape = reuse && cachedModel == model && !changedRate && lastDecay == decay && lastKitDecay == sh.kitDecay;
+        lastDecay = decay;
+        lastKitDecay = sh.kitDecay;
 #else
         const float decay = decaySeconds (decayMul) * sh.kitDecay;
 #endif
@@ -502,32 +520,46 @@ struct Voice
     void hitKick (float decay, const Shared& sh)
     {
         const float attack = slot (0), tone = slot (1), depth = slot (2), time = slot (3);
-        x[0] = slot (4);
-        lpa[0] = onePoleCoef (300.0f * exp2Fast (5.0f * tone), sh.rate);
         lp[1] = 0.0f;
+        penv = 1.0f;
+        if (!sameShape)
+        {
+            x[0] = slot (4);
+            lpa[0] = onePoleCoef (300.0f * exp2Fast (5.0f * tone), sh.rate);
+        }
         if (model == m909)
         {
-            res[0].clear(), res[1].clear(); // the struck networks are not run here: nothing of theirs may wait frozen
+            res[0].clear(), res[1].clear(); // no dormant resonance when switching back from a VCO
             ph[0] = 0.0f;
+            e[0] = amp, e[3] = 0.0f;
+            e[1] = amp * attack * 1.2f;
+            e[2] = amp * attack * 0.6f;
+            if (sameShape)
+                return;
             const float tau = decay / 9.23f; // the held envelope (1 + t/tau) e^(-t/tau) falls 60 dB at 9.23 tau
-            e[0] = amp, e[3] = 0.0f, ec[0] = std::exp (-sh.invRate / tau), x[5] = sh.invRate / tau;
+            ec[0] = std::exp (-sh.invRate / tau), x[5] = sh.invRate / tau;
             bendMul = 11.0f * depth;
-            penv = 1.0f, pcoef = std::exp (-sh.invRate / (0.004f + 0.03f * time));
-            e[1] = amp * attack * 1.2f, ec[1] = decayCoef (0.008f, sh.rate); // the pulse: merges with the first half-cycle
-            e[2] = amp * attack * 0.6f, ec[2] = decayCoef (0.010f, sh.rate);
+            pcoef = std::exp (-sh.invRate / (0.004f + 0.03f * time));
+            ec[1] = decayCoef (0.008f, sh.rate); // the pulse merges with the first half-cycle
+            ec[2] = decayCoef (0.010f, sh.rate);
             x[1] = 1.7f + 6.0f * x[0];
             x[2] = 1.0f / tanhFast (x[1]);
             return;
         }
-        res[0].r = decayCoef (decay, sh.rate);
-        res[0].strike (0.7f * amp); // headroom: the attack's first cycles stand above the body, as recorded
-        penv = 1.0f, pcoef = std::exp (-sh.invRate / (0.001f + 0.0086f * time));
+        if (!sameShape)
+        {
+            res[0].r = decayCoef (decay, sh.rate);
+            pcoef = std::exp (-sh.invRate / (0.001f + 0.0086f * time));
+        }
+        res[0].strike (0.7f * amp); // leave headroom for the attack
         if (model == m808)
         {
-            res[1].clear(); // the 606 style's click network: not run here, not left frozen for a later hit
+            res[1].clear(); // no click network in this model
             bendMul = 7.14f * attack;
             x[3] = 1.5f * depth;
-            e[3] = 1.43f * attack, ec[3] = std::exp (-sh.invRate / 0.003f);
+            e[3] = 1.43f * attack;
+            if (!sameShape)
+                ec[3] = std::exp (-sh.invRate / 0.003f);
             x[4] = 0.2f;
         }
         else
@@ -536,7 +568,9 @@ struct Voice
             x[3] = 0.5f * depth;
             e[3] = 0.0f, ec[3] = 0.0f;
             x[4] = 0.05f;
-            res[1].tune (hz * lfoPitch * 2.15f * invRate, decayCoef (0.015f + 0.06f * time, sh.rate));
+            if (!sameShape)
+                res[1].r = decayCoef (0.015f + 0.06f * time, sh.rate);
+            res[1].tune (hz * lfoPitch * 2.15f * invRate);
             res[1].strike (amp * attack * 1.2f);
         }
         lastFc = hz * lfoPitch * (1.0f + bendMul) * invRate;
@@ -608,30 +642,40 @@ struct Voice
         // four times; at 50 % as they are. The third is the 909 style's.
         auto tuneOf = [this] (int k) { return exp2Fast (2.0f * (slot (5 + k) - 0.5f)); };
         auto ringOf = [this] (int k) { return exp2Fast (4.0f * (slot (8 + k) - 0.5f)); };
-        x[3] = tuneOf (0), x[4] = tuneOf (2);
-        ratio = ratios[model] * tuneOf (1);
+        if (!sameShape)
+        {
+            x[3] = tuneOf (0), x[4] = tuneOf (2);
+            ratio = ratios[model] * tuneOf (1);
+            const bool vca = model == m808;
+            const float ring = vca ? 0.15f : decay;
+            res[0].r = decayCoef (ring * (1.0f + 1.5f * body) * ringOf (0), sh.rate);
+            res[1].r = decayCoef (ring * (vca ? 0.35f : 1.0f) * ringOf (1), sh.rate);
+            if (model == m909)
+                res[2].r = decayCoef (decay * 0.6f * ringOf (2), sh.rate);
+            x[0] = 0.6f + 0.6f * body;
+            x[1] = 1.2f * exp2Fast (0.8f * tone);
+            x[2] = slot (3);
+            ec[0] = vca ? decayCoef (decay, sh.rate) : 1.0f;
+            ec[1] = decayCoef (model == m808 ? 0.012f : 0.008f, sh.rate);
+            ec[2] = decayCoef (0.0012f, sh.rate);
+            f[0].setHz (model == m808 ? 3000.0f : 1000.0f, model == m808 ? 1.4f : 0.7f, sh.rate);
+            f[1].setHz (250.0f * exp2Fast (1.5f * tone), 1.2f, sh.rate);
+        }
         const float c = hz * lfoPitch * invRate;
-        const bool vca = model == m808;
-        const float ring = vca ? 0.15f : decay;
-        res[0].tune (c * x[3], decayCoef (ring * (1.0f + 1.5f * body) * ringOf (0), sh.rate));
-        res[1].tune (c * ratio, decayCoef (ring * (vca ? 0.35f : 1.0f) * ringOf (1), sh.rate));
+        res[0].tune (c * x[3]);
+        res[1].tune (c * ratio);
         res[0].strike (amp * (0.4f + body));
         res[1].strike (amp);
         if (model == m909)
         {
-            res[2].tune (c * 4.5f * x[4], decayCoef (decay * 0.6f * ringOf (2), sh.rate));
+            res[2].tune (c * 4.5f * x[4]);
             res[2].strike (amp * 0.6f);
         }
         else
             res[2].clear();
-        x[0] = 0.6f + 0.6f * body;
-        x[1] = 1.2f * exp2Fast (0.8f * tone);
-        x[2] = slot (3);
-        e[0] = 1.0f, ec[0] = vca ? decayCoef (decay, sh.rate) : 1.0f;
-        e[1] = amp * slot (2) * (model == m808 ? 1.0f : 0.6f), ec[1] = decayCoef (model == m808 ? 0.012f : 0.008f, sh.rate);
-        e[2] = amp * slot (4) * 0.6f, ec[2] = decayCoef (0.0012f, sh.rate);
-        f[0].setHz (model == m808 ? 3000.0f : 1000.0f, model == m808 ? 1.4f : 0.7f, sh.rate);
-        f[1].setHz (250.0f * exp2Fast (1.5f * tone), 1.2f, sh.rate);
+        e[0] = 1.0f;
+        e[1] = amp * slot (2) * (model == m808 ? 1.0f : 0.6f);
+        e[2] = amp * slot (4) * 0.6f;
     }
     [[gnu::always_inline]] bool renderRim (float* out, int n)
     {
@@ -675,7 +719,8 @@ struct Voice
         static constexpr float ratios[] = { 1.89f, 1.38f, 1.5f }, pitchOct[] = { 0.3f, 1.0f, 0.6f };
         ratio = ratios[model] * exp2Fast (0.5f * slot (3));
         bendMul = exp2Fast (pitchOct[model] * slot (5)) - 1.0f;
-        pcoef = decayCoef (0.004f * std::pow (40.0f, slot (6)), sh.rate);
+        if (!sameShape)
+            pcoef = decayCoef (0.004f * std::pow (40.0f, slot (6)), sh.rate);
         penv = 1.0f;
         x[0] = (model == m909 ? 0.75f : 0.55f) * lower (1.0f, 1.0f - mix);
         x[1] = model == m909 ? 0.55f * lower (1.0f, 1.0f + mix) : (model == m808 ? 0.05f : 0.04f) * exp2Fast (3.0f * mix);
@@ -684,23 +729,32 @@ struct Voice
         {
             res[0].clear(), res[1].clear(); // as the kick's: the networks rest here, so they start empty back there
             ph[0] = ph[1] = 0.0f;
-            e[0] = amp, ec[0] = decayCoef (decay, sh.rate);
-            e[3] = amp, ec[3] = decayCoef (decay * 0.6f, sh.rate);
+            e[0] = e[3] = amp;
+            if (!sameShape)
+            {
+                ec[0] = decayCoef (decay, sh.rate);
+                ec[3] = decayCoef (decay * 0.6f, sh.rate);
+            }
             x[3] = 0.8f, x[4] = 1.0f / tanhFast (0.8f);
         }
         else
         {
             const float c = hz * lfoPitch * (1.0f + bendMul) * invRate;
-            res[0].tune (c, decayCoef (decay, sh.rate));
-            res[1].tune (c * ratio, decayCoef (decay * 0.55f, sh.rate));
+            res[0].tune (c, sameShape ? res[0].r : decayCoef (decay, sh.rate));
+            res[1].tune (c * ratio, sameShape ? res[1].r : decayCoef (decay * 0.55f, sh.rate));
             res[0].strike (amp);
             res[1].strike (amp);
         }
         static constexpr float snapScale[] = { 1.0f, 3.0f, 0.9f }, snapLevel[] = { 2.0f, 0.8f, 2.2f };
+        e[1] = amp * snappy * snapLevel[model];
+        e[2] = amp * snappy * 0.6f;
+        lp[1] = model == m909 ? 0.0f : 1.0f;
+        if (sameShape)
+            return;
         const float snapTime = 0.05f * std::pow (16.0f, slot (2)) * snapScale[model];
-        e[1] = amp * snappy * snapLevel[model], ec[1] = decayCoef (snapTime, sh.rate);
-        e[2] = amp * snappy * 0.6f, ec[2] = decayCoef (0.06f, sh.rate);
-        lp[1] = model == m909 ? 0.0f : 1.0f, lpa[1] = 1.0f - std::exp (-sh.invRate / 0.015f); // the 909's swell
+        ec[1] = decayCoef (snapTime, sh.rate);
+        ec[2] = decayCoef (0.06f, sh.rate);
+        lpa[1] = 1.0f - std::exp (-sh.invRate / 0.015f); // the 909's swell
         if (model == m808)
         {
             f[0].setHz (1200.0f, 1.4f, sh.rate);
@@ -789,10 +843,17 @@ struct Voice
         count = 0;
         countNext = burstGap;
         rampLen = std::max (1, (int32_t) (0.002f * sh.rate));
-        x[5] = decayCoef (gapMs * 0.0011f, sh.rate);                     // a burst falling within its gap
-        x[6] = decayCoef (0.01f + 0.1f * slot (2), sh.rate);              // the last one
+        if (!sameShape)
+        {
+            x[5] = decayCoef (gapMs * 0.0011f, sh.rate); // a burst falling within its gap
+            x[6] = decayCoef (0.01f + 0.1f * slot (2), sh.rate); // the last one
+            ec[1] = decayCoef (decay, sh.rate);
+            lpa[0] = onePoleCoef (800.0f * std::pow (16.0f, slot (7)), sh.rate);
+            lpa[1] = onePoleCoef (1500.0f, sh.rate);
+            f[2].setHz (450.0f, 1.4f, sh.rate);
+        }
         e[0] = amp, ec[0] = burstsLeft > 0 ? x[5] : x[6];
-        e[1] = 0.0f, ec[1] = decayCoef (decay, sh.rate);
+        e[1] = 0.0f;
         x[0] = lower (1.0f, 1.0f - slot (3)) * 1.6f;
         x[1] = lower (1.0f, 1.0f + slot (3)) * 1.2f;
         const float q = 1.2f + 3.5f * slot (5), size = slot (6);
@@ -801,9 +862,6 @@ struct Voice
         f[0].setHz (centre, 1.0f / q, sh.rate);
         f[1].setHz (centre * 0.55f, 1.0f / (0.7f * q), sh.rate);
         x[2] = higher (0.0f, size) * 1.2f;
-        lpa[0] = onePoleCoef (800.0f * std::pow (16.0f, slot (7)), sh.rate);
-        lpa[1] = onePoleCoef (1500.0f, sh.rate);
-        f[2].setHz (450.0f, 1.4f, sh.rate);
         x[3] = slot (4);
         x[4] = amp;
     }
@@ -859,18 +917,25 @@ struct Voice
         {
             res[0].clear(), res[1].clear(); // as the kick's: the networks rest here, so they start empty back there
             bendMul = exp2Fast (1.4f * pe) - 1.0f;
-            pcoef = decayCoef (0.02f * std::pow (30.0f, pd), sh.rate);
+            if (!sameShape)
+                pcoef = decayCoef (0.02f * std::pow (30.0f, pd), sh.rate);
             penv = 1.0f;
             ph[0] = ph[1] = 0.0f;
-            e[0] = amp, ec[0] = decayCoef (decay, sh.rate);
+            e[0] = amp;
+            if (!sameShape)
+                ec[0] = decayCoef (decay, sh.rate);
         }
         else
         {
             x[5] = (model == m808 ? 0.4f : 1.5f) * pe;             // how far the ring's size raises the pitch
-            penv = 1.0f, pcoef = std::exp (-4.0f * sh.invRate / (0.001f + 0.007f * pd)); // the attack's glide, a 4th-sample step
+            penv = 1.0f;
             x[6] = 0.3f;
-            res[0].r = decayCoef (decay, sh.rate);
-            res[1].r = decayCoef (decay * 0.8f, sh.rate);
+            if (!sameShape)
+            {
+                pcoef = std::exp (-4.0f * sh.invRate / (0.001f + 0.007f * pd));
+                res[0].r = decayCoef (decay, sh.rate);
+                res[1].r = decayCoef (decay * 0.8f, sh.rate);
+            }
             res[0].strike (amp);
             if (x[1] > 0.0f)
                 res[1].strike (amp);
@@ -881,14 +946,18 @@ struct Voice
             res[0].tune (c);
             res[1].tune (c * ratio);
         }
-        e[1] = amp * slot (0) * 0.5f, ec[1] = decayCoef (0.02f * std::pow (40.0f, slot (2)), sh.rate);
+        e[1] = amp * slot (0) * 0.5f;
+        e[2] = 1.2f * amp * slot (9);
+        if (sameShape)
+            return;
+        ec[1] = decayCoef (0.02f * std::pow (40.0f, slot (2)), sh.rate);
         lpa[0] = onePoleCoef (200.0f * std::pow (32.0f, slot (1)), sh.rate);
         // Detail (the TR-1000's, on its 909 toms): the highs brought out, the edges of the tom squared off and kept
         // above 1.5 kHz. Attack (new): the stick's click, a pulse with some noise, gone in about 5 ms. Tone (new): a
         // low pass down from open (to 400 Hz), or a high pass up (to 800 Hz).
         x[7] = slot (8);
         f[2].setHz (1500.0f, 1.0f, sh.rate);
-        e[2] = 1.2f * amp * slot (9), ec[2] = decayCoef (0.005f, sh.rate);
+        ec[2] = decayCoef (0.005f, sh.rate);
         const float tone = slot (10);
         x[8] = tone < 0.0f ? 1.0f : tone > 0.0f ? 2.0f : 0.0f;
         if (tone < 0.0f)
@@ -1001,7 +1070,7 @@ struct Voice
     {
         const float tone = slot (0), blend = slot (3), spread = 0.25f + 1.75f * slot (4);
 #ifdef FOUNDRY_NEON
-        if (!sh.neon || cachedModel != model || metalSpread != spread)
+        if (!sh.neon || cachedModel != model)
 #endif
         {
             const float* set = metalHz[model];
@@ -1011,49 +1080,68 @@ struct Voice
             geo = std::pow (geo, 1.0f / 6.0f);
             for (int k = 0; k < 6; ++k)
                 metalBase[k] = geo * std::pow (set[k] / geo, spread);
-#ifdef FOUNDRY_NEON
-            metalSpread = spread;
-#endif
         }
+        // The oscillator bank follows pitch on every strike. The envelope
+        // heights depend on velocity, even with identical coefficients.
+        for (int k = 0; k < 6; ++k)
+            dt[k] = lower (metalBase[k] * hz * lfoPitch * invRate, 0.3f);
+        e[0] = amp;
+        e[2] = (model == m808 && cymbal) ? amp : 0.0f;
+        const float knee = model == m909 ? 0.0f : spec->knee[model];
+        // The swing VCAs let go below a share of the envelope's peak.
+        // The closed 808 hat bends down to zero, the open one holds then drops.
+        x[12] = knee * amp;
+        if (model == m909)
+        {
+            clockInc = 30000.0f * hz * lfoPitch / spec->hz[model] * invRate;
+            clock = 1.0f;
+            // The ROM envelope rate follows the pitch at the strike.
+            const float pitch = hz * lfoPitch;
+            if (!sameShape || pitch != x[5])
+            {
+                x[5] = pitch;
+                const float natural = spec->decay[m909][1] * spec->hz[model] / pitch;
+                ec[1] = decayCoef (natural, sh.rate);
+            }
+            e[1] = 1.0f;
+            e[3] = 0.0f;
+            lp[0] = lp[1] = 0.0f;
+        }
+        else if (model == m606)
+            e[1] = cymbal || knee > 0.0f ? amp : 0.0f;
+        else if (cymbal)
+            e[1] = amp;
+        if (sameShape)
+            return;
         float sum = 0.0f;
         for (int k = 0; k < 6; ++k)
         {
             gain[k] = clampf (1.0f + 5.0f * blend - (float) k, 0.0f, 1.0f) * metalWeight[k];
             sum += gain[k];
-            dt[k] = lower (metalBase[k] * hz * lfoPitch * invRate, 0.3f); // a step under a cycle, even swung by XMod
         }
         x[0] = 0.9f * slot (2);
         x[1] = slot (5);
         x[2] = clampf (slot (7) + metalNoise[model], 0.0f, 1.0f);
         x[3] = 1.0f / higher (sum, 1.0f);
         const float err = slot (6);
-        e[0] = amp, ec[0] = decayCoef (decay, sh.rate);
-        e[2] = 0.0f; // the 808 cymbal's top band (set below); in the others it must not keep the voice going
-        // The swing VCAs let go below a share of the envelope's peak: the 808 closed hat's fade bends down to nothing
-        // (about 90 ms at the default), the open hat's holds then drops.
-        const float knee = model == m909 ? 0.0f : spec->knee[model];
-        x[12] = knee * amp, x[13] = 1.0f / (1.0f - knee);
+        ec[0] = decayCoef (decay, sh.rate);
+        x[13] = 1.0f / (1.0f - knee);
         if (model == m909)
         {
             quant = exp2Fast (5.0f - 3.0f * err);
             x[9] = spec->knee[m909] > 0.0f ? 1.0f : 0.0f; // the VCA's envelope held before it falls (the crash)
-            x[10] = 0.0f, e[3] = 0.0f;
+            x[10] = 0.0f;
             if (x[9] > 0.0f)
             {
                 const float tau = decay / 9.23f;
                 ec[0] = std::exp (-sh.invRate / tau), x[10] = sh.invRate / tau;
             }
-            clockInc = 30000.0f * hz * lfoPitch / spec->hz[model] * invRate;
-            clock = 1.0f;
-            const float natural = spec->decay[m909][1] * spec->hz[model] / (hz * lfoPitch); // the sample's own length
-            e[1] = 1.0f, ec[1] = decayCoef (natural, sh.rate);
             f[0].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone), 1.4f, sh.rate);
             f[3].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone), 1.4f, sh.rate);
             f[1].setHz (500.0f * std::pow (4.0f, slot (2) - 0.5f), 0.5f, sh.rate);
             x[4] = cymbal ? 0.6f * higher (0.0f, slot (1) + 0.5f) : 0.0f; // the body band's share
             f[2].setHz (cymbal ? spec->aux : 14000.0f, 1.3f, sh.rate); // the DAC's low pass (the ride's brighter)
             f[4].setHz (13000.0f, 1.3f, sh.rate); // the ROM's band: nothing above half its 30 kHz clock
-            lp[0] = lp[1] = 0.0f;                 // the words either side of now
             return;
         }
         x[6] = err;
@@ -1079,9 +1167,9 @@ struct Voice
                 f[3].setHz (5000.0f, 1.4f, sh.rate);
                 f[4].setHz (10500.0f, 0.8f, sh.rate);
                 lpa[0] = onePoleCoef (10500.0f, sh.rate);
-                e[1] = amp, ec[1] = decayCoef (decay, sh.rate);
-                e[0] = amp, ec[0] = decayCoef (decay * 0.6f, sh.rate);
-                e[2] = amp, ec[2] = decayCoef (0.12f * sh.kitDecay, sh.rate);
+                ec[1] = ec[0];
+                ec[0] = decayCoef (decay * 0.6f, sh.rate);
+                ec[2] = decayCoef (0.12f * sh.kitDecay, sh.rate);
                 x[9] = 0.12f * (1.0f - 0.3f * tone), x[10] = 0.25f, x[11] = 3.0f * (1.0f + tone);
             }
         }
@@ -1092,10 +1180,20 @@ struct Voice
             f[1].setHz ((cymbal ? 8000.0f : 9000.0f) * lift, 1.4f, sh.rate);
             f[2].setHz (5000.0f * lift, 1.4f, sh.rate);
             if (cymbal || knee > 0.0f)
-                e[1] = amp, ec[1] = decayCoef (0.1f * sh.kitDecay, sh.rate); // the burst, over the long tail
-            else
-                e[1] = 0.0f; // none (the closed hat): and nothing left from another style's hit
+                ec[1] = decayCoef (0.1f * sh.kitDecay, sh.rate); // the burst, over the long tail
         }
+    }
+
+    [[gnu::always_inline]] static float metalRect (float phase, float step, float duty)
+    {
+#ifdef FOUNDRY_NEON
+        // A typical sample is outside both edge windows. The margin
+        // includes the rounding in phase + 1 - duty and the wrap.
+        const float near = std::min (phase, 1.0f - phase);
+        if (std::min (near, std::fabs (phase - duty)) > step + 0x1p-21f)
+            return phase < duty ? 1.0f : -1.0f;
+#endif
+        return rectAt (phase, step, duty);
     }
 
     // The six oscillators and what is added to them, one sample.
@@ -1111,7 +1209,7 @@ struct Voice
             // advance the six independent phases in groups of four and two.
             for (int k = 0; k < 6; ++k)
             {
-                o[k] = rectAt (ph[k], dt[k], duty);
+                o[k] = metalRect (ph[k], dt[k], duty);
                 sum += gain[k] * o[k];
             }
             if (vectorPhase)
@@ -1155,7 +1253,7 @@ struct Voice
             for (int k = 0; k < 6; ++k)
             {
                 const float d = dt[k] * (1.0f + xmod * prev);
-                const float v = rectAt (ph[k], d, duty);
+                const float v = metalRect (ph[k], d, duty);
                 ph[k] += d;
 #ifdef FOUNDRY_NEON
                 // dt <= 0.3 and XMod <= 0.9. The increment is positive
@@ -1264,21 +1362,26 @@ struct Voice
     void hitCowbell (float decay, const Shared& sh)
     {
         static constexpr float ratios[] = { 1.4815f, 1.4957f, 1.507f }, band[] = { 1000.0f, 1200.0f, 1400.0f };
-        ratio = ratios[model] * exp2Fast (0.3f * slot (0));
-        const float mix = slot (1);
-        x[0] = lower (1.0f, 1.0f - mix);
-        x[1] = lower (1.0f, 1.0f + mix);
-        x[2] = 0.5f * slot (2);
-        x[3] = slot (4);
-        x[4] = slot (5);
-        x[5] = slot (3);
-        x[6] = exp2Fast (slot (6) * (1.0f / 12.0f));
-        x[7] = lower (1.0f, std::fabs (slot (6)) * 2.0f);
+        if (!sameShape)
+        {
+            ratio = ratios[model] * exp2Fast (0.3f * slot (0));
+            const float mix = slot (1);
+            x[0] = lower (1.0f, 1.0f - mix);
+            x[1] = lower (1.0f, 1.0f + mix);
+            x[2] = 0.5f * slot (2);
+            x[3] = slot (4);
+            x[4] = slot (5);
+            x[5] = slot (3);
+            x[6] = exp2Fast (slot (6) * (1.0f / 12.0f));
+            x[7] = lower (1.0f, std::fabs (slot (6)) * 2.0f);
+            f[0].setHz (band[model] * 0.9f * exp2Fast (slot (7)), 0.67f, sh.rate);
+            ec[0] = decayCoef (0.09f * sh.kitDecay, sh.rate);
+            ec[1] = decayCoef (decay, sh.rate);
+        }
         const float c = hz * lfoPitch * invRate;
         dt[0] = c, dt[1] = c * ratio, dt[2] = c * x[6], dt[3] = c * x[5];
-        f[0].setHz (band[model] * 0.9f * exp2Fast (slot (7)), 0.67f, sh.rate);
-        e[0] = amp * 0.85f, ec[0] = decayCoef (0.09f * sh.kitDecay, sh.rate);
-        e[1] = amp * 0.15f, ec[1] = decayCoef (decay, sh.rate);
+        e[0] = amp * 0.85f;
+        e[1] = amp * 0.15f;
     }
     [[gnu::always_inline]] float bellOsc (int k, float d, float shape)
     {
@@ -1316,18 +1419,25 @@ struct Voice
     // noise on the strike, Tone tilts it.
     void hitClave (float decay, const Shared& sh)
     {
-        res[0].tune (hz * lfoPitch * invRate, decayCoef (decay, sh.rate));
+        if (!sameShape)
+        {
+            res[0].r = decayCoef (decay, sh.rate);
+            if (model == m909)
+                res[1].r = decayCoef (decay * 0.7f, sh.rate);
+            ec[1] = decayCoef (0.0015f, sh.rate);
+            lpa[0] = onePoleCoef (1500.0f, sh.rate);
+            x[0] = slot (1);
+        }
+        res[0].tune (hz * lfoPitch * invRate);
         res[0].strike (amp);
         if (model == m909)
         {
-            res[1].tune (hz * lfoPitch * 1.47f * invRate, decayCoef (decay * 0.7f, sh.rate));
+            res[1].tune (hz * lfoPitch * 1.47f * invRate);
             res[1].strike (amp * 0.6f);
         }
         else
             res[1].clear(); // a 909 hit's second network, unheard here, must not keep the voice going
-        e[1] = amp * slot (0) * 0.8f, ec[1] = decayCoef (0.0015f, sh.rate);
-        lpa[0] = onePoleCoef (1500.0f, sh.rate);
-        x[0] = slot (1);
+        e[1] = amp * slot (0) * 0.8f;
     }
     [[gnu::always_inline]] bool renderClave (float* out, int n)
     {
@@ -1350,10 +1460,13 @@ struct Voice
         const float corner = hz * lfoPitch * exp2Fast (slot (1));
         f[0].setHz (corner, 1.2f, sh.rate);
         f[1].setHz (corner * 1.3f, 0.4f, sh.rate);
+        count = 0;
+        e[0] = amp;
+        if (sameShape)
+            return;
         const float attack = 0.5f + 30.0f * slot (0) * slot (0);
         rampLen = std::max (1, (int32_t) (attack * 0.001f * sh.rate));
-        count = 0;
-        e[0] = amp, ec[0] = decayCoef (decay, sh.rate);
+        ec[0] = decayCoef (decay, sh.rate);
         lpa[0] = onePoleCoef (12000.0f, sh.rate);
     }
     [[gnu::always_inline]] bool renderMaraca (float* out, int n)
