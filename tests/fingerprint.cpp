@@ -308,6 +308,54 @@ int sp16NeonChecks()
         }
     }
     std::printf ("SP-16 edits: 3 block sizes, %d changed\n", failures - beforeEdits);
+
+    // At 44.1 kHz a 0.25 ms nudge places the kick on frame 11.
+    // The new tuning at frame 8 must be audible there, but the one at
+    // frame 12 waits for the next strike. Sample pan at the 16-frame tick.
+    Scenario timing {};
+    timing.rate = 44100.0;
+    timing.seconds = 0.12;
+    timing.values = { { "BD Nudge", 0.25 }, { "CH Model", 1 }, { "RD Model", 1 },
+                      { "CH Detune", 0.15 }, { "RD Detune", 0.8 } };
+    auto note = [&] (uint64_t at, int voice) {
+        timing.events.push_back ({ at, Event::noteOn, "", (double) padKey (voice), 0.85 });
+    };
+    auto edit = [&] (uint64_t at, const char* name, double value) {
+        timing.events.push_back ({ at, Event::param, name, value });
+    };
+    note (0, 0);
+    edit (4, "BD Level", -5);
+    edit (8, "BD Tune", 11);
+    edit (12, "BD Tune", -7);
+    edit (15, "BD Pan", -0.85);
+    edit (17, "BD Pan", 0.75);
+    edit (33, "SD Tune", 9);
+    note (36, 2);
+    edit (37, "SD Tune", -5);
+    edit (40, "Volume", -8);
+    note (47, 7);
+    note (47, 10);
+    for (unsigned i = 0; i < 96; ++i)
+        edit (192 + i, "SD Pan", (int (i % 19) - 9) * 0.1);
+    edit (729, "CH Detune", 0.8);
+    edit (731, "CH Decay", 0.9);
+    note (732, 7);
+    note (732, 10);
+    note (971, 0);
+    edit (977, "BD Tone", 0.8);
+    edit (985, "BD Tone", 0.2);
+    const int beforeTiming = failures;
+    for (unsigned block : { 1, 7, 16, 37, 64, 128 })
+    {
+        timing.block = block;
+        const uint64_t hash = render (timing);
+        if (hash != 0x0c13277763084eb0ull)
+        {
+            std::fprintf (stderr, "SP-16 timing: block %u produced %016llx\n", block, (unsigned long long) hash);
+            ++failures;
+        }
+    }
+    std::printf ("SP-16 timing: 6 block sizes, %d changed\n", failures - beforeTiming);
     return failures;
 }
 #endif

@@ -529,6 +529,15 @@ struct FlushDenormals
 };
 
 #ifdef FOUNDRY_NEON
+inline bool voiceEdit (const clap_event_header* e)
+{
+    if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE ||
+        e->size < sizeof (clap_event_param_value))
+        return false;
+    const auto id = reinterpret_cast<const clap_event_param_value*> (e)->param_id;
+    return id >= voiceIdBase && id < idLimit;
+}
+
 // Hosts may repeat a knob at every frame. Look ahead only through exact
 // repeats of the current engine value. Leave every event in the queue for
 // handle() to publish in order, before the next effective change.
@@ -545,6 +554,22 @@ inline bool repeatsValue (const Plugin& p, const clap_event_header* e)
     return !std::memcmp (&value, &p.applied[i], sizeof value);
 }
 #endif
+
+// Keep the full parameter snapshot off the usual process stack.
+[[gnu::noinline]] void applyPendingPreset (Plugin& p)
+{
+    // A concurrent preset must reach the engine in one piece. Never spin in audio.
+    const unsigned generation = p.generation().load (std::memory_order_acquire);
+    float snapshot[paramCount];
+    for (uint32_t i = 0; i < paramCount; ++i) snapshot[i] = p.values[i].load (std::memory_order_relaxed);
+    std::atomic_thread_fence (std::memory_order_acquire);
+    if ((generation & 1) || generation != p.generation().load (std::memory_order_relaxed))
+        p.mainChanged.store (true, std::memory_order_release);
+    else
+        for (uint32_t i = 0; i < paramCount; ++i)
+            if (snapshot[i] != p.applied[i])
+                p.applied[i] = snapshot[i], p.engine.set (table().rows[i].id, snapshot[i]);
+}
 
 clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process* process)
 {
@@ -569,19 +594,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.edits.send (p.host, process->in_events, process->out_events);
 #endif
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
-    {
-        // A concurrent preset must reach the engine in one piece. Never spin in audio.
-        const unsigned generation = p.generation().load (std::memory_order_acquire);
-        float snapshot[paramCount];
-        for (uint32_t i = 0; i < paramCount; ++i) snapshot[i] = p.values[i].load (std::memory_order_relaxed);
-        std::atomic_thread_fence (std::memory_order_acquire);
-        if ((generation & 1) || generation != p.generation().load (std::memory_order_relaxed))
-            p.mainChanged.store (true, std::memory_order_release);
-        else
-            for (uint32_t i = 0; i < paramCount; ++i)
-                if (snapshot[i] != p.applied[i])
-                    p.applied[i] = snapshot[i], p.engine.set (table().rows[i].id, snapshot[i]);
-    }
+        applyPendingPreset (p);
     // The host's transport first: notes at the block's first frame read the song's place (chance, cycles).
     updateTransport (p, process->transport);
 
@@ -607,9 +620,24 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 #ifdef FOUNDRY_NEON
         while (boundary < count && repeatsValue (p, in->get (in, boundary)))
             ++boundary;
+        // Voice controls are sampled only at a strike or a control tick.
+        // Keep all writes in order, but render up to that first reader or
+        // any other event (including notes, transport and master controls).
+        if (boundary < count && voiceEdit (in->get (in, boundary)) && p.engine.nextDue > p.engine.now)
+        {
+            const int64_t remaining = std::min (tick - p.engine.now % tick, p.engine.nextDue - p.engine.now);
+            const uint32_t stop = done + std::min (frames - done, (uint32_t) remaining);
+            if (in->get (in, boundary)->time < stop)
+            {
+                until = stop;
+                do
+                    ++boundary;
+                while (boundary < count && in->get (in, boundary)->time < stop && voiceEdit (in->get (in, boundary)));
+            }
+        }
 #endif
         if (boundary < count)
-            until = std::min<uint32_t> (frames, std::max<uint32_t> (in->get (in, boundary)->time, done + 1));
+            until = std::min<uint32_t> (until, std::max<uint32_t> (in->get (in, boundary)->time, done + 1));
         p.engine.render (left + done, right ? right + done : nullptr, until - done, keyL ? keyL + done : nullptr, keyR ? keyR + done : nullptr);
         done = until;
     }

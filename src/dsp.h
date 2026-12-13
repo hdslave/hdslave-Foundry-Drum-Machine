@@ -38,11 +38,28 @@ inline float higher (float a, float b) { return std::fmax (a, b); }
 inline float clampf (float x, float lo, float hi) { return std::fmin (std::fmax (x, lo), hi); }
 #endif
 
+// Round the DAC word or compressor exponent with the host's rounding direction, preserving
+// signed zero. At 2^23 the spacing of consecutive floats is exactly one.
+inline float roundWord (float x, [[maybe_unused]] bool nearestFlush)
+{
+#ifdef FOUNDRY_NEON
+    if (!nearestFlush)
+        return std::rint (x);
+    constexpr float unit = 0x1p23f;
+    if (std::fabs (x) >= unit)
+        return x;
+    const float bias = std::copysign (unit, x);
+    return std::copysign ((x + bias) - bias, x);
+#else
+    return std::rint (x);
+#endif
+}
+
 // 2^x to about 3e-6 relative: the integer part by rounding, the rest a polynomial over [-0.5, 0.5]. For pitch and
 // cutoff, whose octaves stay within +-30; decays use exp (they sit so near 1 that this error would show).
-[[gnu::always_inline]] inline float exp2Fast (float x)
+[[gnu::always_inline]] inline float exp2Fast (float x, bool nearestFlush = false)
 {
-    const float xi = std::rint (x), f = x - xi;
+    const float xi = roundWord (x, nearestFlush), f = x - xi;
     const float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * (0.00961813f + f * 0.00133336f))));
     const int32_t bits = ((int32_t) xi + 127) << 23;
     float scale;
@@ -121,23 +138,6 @@ inline float32x2_t phaseSines (float32x2_t p)
     return vmul_f32 (t, y);
 }
 #endif
-
-// Quantize the DAC word with the host's rounding direction, preserving
-// signed zero. At 2^23 the spacing of consecutive floats is exactly one.
-inline float roundWord (float x, [[maybe_unused]] bool nearestFlush)
-{
-#ifdef FOUNDRY_NEON
-    if (!nearestFlush)
-        return std::rint (x);
-    constexpr float unit = 0x1p23f;
-    if (std::fabs (x) >= unit)
-        return x;
-    const float bias = std::copysign (unit, x);
-    return std::copysign ((x + bias) - bias, x);
-#else
-    return std::rint (x);
-#endif
-}
 
 // Modulation can reverse a snare or bell oscillator. Correct truncation
 // towards zero before the subtraction, keeping floor's single rounding.
