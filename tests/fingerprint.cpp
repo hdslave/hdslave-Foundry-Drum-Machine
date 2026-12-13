@@ -3,7 +3,7 @@
 // the current sound gives, and `make test` fails if one changes: work meant to keep the sound (a speed-up, a
 // clean-up) must leave them all as they are. A change meant to change the sound updates the file with
 // `make fingerprint-update`.
-//   fingerprint PLUGIN.clap [EXPECTED.txt | --audio]
+//   fingerprint PLUGIN.clap [EXPECTED.txt | --audio | --sp16-neon]
 // Hashes hold for this toolchain and these flags (Melodee's build image, -O3 -mcpu=cortex-a55 -ffp-contract=fast):
 // another compiler may round differently.
 #include <clap/clap.h>
@@ -208,13 +208,66 @@ uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool rese
     return hash;
 }
 #include "audio_checks.h"
+
+#if defined(__arm__)
+// Golden renders from the pre-NEON ARMv7 plug-in with DriftOS's audio FPSCR.
+// Strike the same voices repeatedly, then change individual cache inputs.
+// The cuts exercise both SIMD widths, the unaligned tails and one-frame calls.
+int sp16NeonChecks()
+{
+    Scenario s {};
+    s.rate = 44100.0;
+    s.seconds = 0.35;
+    s.values = { { "SD Model", 1 }, { "SD Freq Mod", 1 }, { "LT Model", 1 }, { "LT Detune", 0.65 },
+                 { "LT LFO Target", 2 }, { "LT LFO Depth", 0.9 }, { "LT Reverb", 0.7 }, { "CH Reverb", 0.4 },
+                 { "CH Flt Type", 1 }, { "CH Cutoff", 0.3 }, { "CH Flt Env", 0.65 }, { "Reverb Mod", 0 } };
+    for (unsigned i = 0; i < 12; ++i)
+    {
+        const uint64_t at = 811 * i;
+        auto change = [&] (const char* name, double value) { s.events.push_back ({ at, Event::param, name, value }); };
+        if (i == 2) change ("CH Detune", 0.95);
+        if (i == 3) change ("CH Decay", 0.9);
+        if (i == 4) change ("CH Flt Decay", 0.05);
+        if (i == 5) change ("CH Model", 2);
+        if (i == 6) change ("CH XMod", 1);
+        if (i == 7) change ("CH Model", 1);
+        if (i == 8) change ("CH Model", 0);
+        if (i == 9) change ("CH XMod", 0);
+        if (i == 10) change ("Kit Decay", 0.6);
+        change ("LT Pan", i % 2 ? 0.65 : -0.45);
+        change ("Reverb Mod", i < 4 ? 0.0 : 0.9);
+        for (int voice : { 2, 4, 7 })
+            s.events.push_back ({ at, Event::noteOn, "", (double) padKey (voice), 1.0 });
+    }
+    // Interleave redundant writes with audible changes and a strike.
+    for (unsigned i = 0; i < 64; ++i)
+        s.events.push_back ({ 9984 + i, Event::param, "Kit Decay", 0.6 });
+    s.events.push_back ({ 9991, Event::param, "Keys Voice", 5 });
+    s.events.push_back ({ 9992, Event::param, "LT Tune", 24 });
+    s.events.push_back ({ 9993, Event::noteOn, "", 127, 1.0 });
+
+    int failures = 0;
+    for (unsigned block : { 1, 2, 3, 4, 7, 15, 37, 64, 128 })
+    {
+        s.block = block;
+        const uint64_t hash = render (s);
+        if (hash != 0x999b5dcc3e7eadafull)
+        {
+            std::fprintf (stderr, "SP-16 NEON: block %u produced %016llx\n", block, (unsigned long long) hash);
+            ++failures;
+        }
+    }
+    std::printf ("SP-16 NEON: 9 block sizes, %d changed\n", failures);
+    return failures;
+}
+#endif
 } // namespace
 
 int main (int argc, char** argv)
 {
     if (argc < 2)
     {
-        std::printf ("usage: fingerprint PLUGIN.clap [EXPECTED.txt]\n");
+        std::printf ("usage: fingerprint PLUGIN.clap [EXPECTED.txt | --audio | --sp16-neon]\n");
         return 2;
     }
 #if defined(_WIN32)
@@ -230,18 +283,24 @@ int main (int argc, char** argv)
         return 1;
     }
     factory = static_cast<const clap_plugin_factory*> (entry->get_factory (CLAP_PLUGIN_FACTORY_ID));
-    if (argc == 3 && std::strcmp (argv[2], "--audio") == 0)
+    const bool audio = argc == 3 && std::strcmp (argv[2], "--audio") == 0;
+#if defined(__arm__)
+    const bool neon = argc == 3 && std::strcmp (argv[2], "--sp16-neon") == 0;
+#else
+    constexpr bool neon = false;
+#endif
+    if (audio || neon)
     {
 #if defined(__arm__)
         // Match DriftOS's audio-thread flush-to-zero setting. Without this
         // the tom's click envelope can stay subnormal for the entire test.
         unsigned fpscr;
         asm volatile (".fpu neon\nvmrs %0, fpscr" : "=r"(fpscr));
-        asm volatile ("vmsr fpscr, %0" :: "r"(fpscr | (1u << 24)));
-#endif
-        int failures = audioChecks();
-#if defined(__arm__)
+        asm volatile ("vmsr fpscr, %0" :: "r"((fpscr & ~(3u << 22)) | (1u << 24)));
+        const int failures = neon ? sp16NeonChecks() : audioChecks();
         asm volatile ("vmsr fpscr, %0" :: "r"(fpscr));
+#else
+        const int failures = audioChecks();
 #endif
         entry->deinit();
         return failures ? 1 : 0;

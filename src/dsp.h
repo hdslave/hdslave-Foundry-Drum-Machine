@@ -6,12 +6,37 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(FOUNDRY_SP16) && defined(__arm__) && defined(__ARM_NEON)
+#define FOUNDRY_NEON 1
+#include <arm_neon.h>
+#endif
+
 namespace foundry
 {
 constexpr float pi = 3.14159265358979f;
 
+#ifdef FOUNDRY_NEON
+// ARMv7 NEON always rounds to nearest and flushes subnormals. Follow the
+// host's FPSCR, including when it changes between audio callbacks.
+inline bool neonAudioMode()
+{
+    unsigned fpscr;
+    asm volatile ("vmrs %0, fpscr" : "=r" (fpscr));
+    constexpr unsigned flush = 1u << 24, rounding = 3u << 22;
+    return (fpscr & (flush | rounding)) == flush;
+}
+// Ordered, finite voice parameters and envelope levels on the audio path.
+inline float lower (float a, float b) { return a < b ? a : b; }
+inline float higher (float a, float b) { return a > b ? a : b; }
+// Avoid two soft-float libm calls per clamp on the unit. Test the low
+// bound first so an unordered input still selects lo.
+inline float clampf (float x, float lo, float hi) { return x >= lo ? (x > hi ? hi : x) : lo; }
+#else
+inline float lower (float a, float b) { return std::fmin (a, b); }
+inline float higher (float a, float b) { return std::fmax (a, b); }
 // Two branch-free instructions (fmaxnm, fminnm); a NaN comes out as `lo`.
 inline float clampf (float x, float lo, float hi) { return std::fmin (std::fmax (x, lo), hi); }
+#endif
 
 // 2^x to about 3e-6 relative: the integer part by rounding, the rest a polynomial over [-0.5, 0.5]. For pitch and
 // cutoff, whose octaves stay within +-30; decays use exp (they sit so near 1 that this error would show).
@@ -47,13 +72,14 @@ inline float log2Fast (float x)
 }
 
 // sin(2 pi x) for any x, to about 4e-6: one period folded to a quarter, then a minimax polynomial.
+constexpr float sinC1 = 0.99999660f, sinC3 = -0.16664824f, sinC5 = 0.00830629f, sinC7 = -0.00018363f;
 inline float sin2pi (float x)
 {
     x -= std::rint (x); // [-0.5, 0.5]
     const float up = 0.5f - x, down = -0.5f - x;
     x = x > 0.25f ? up : (x < -0.25f ? down : x);
     const float t = 2.0f * pi * x, t2 = t * t;
-    return t * (0.99999660f + t2 * (-0.16664824f + t2 * (0.00830629f + t2 * -0.00018363f)));
+    return t * (sinC1 + t2 * (sinC3 + t2 * (sinC5 + t2 * sinC7)));
 }
 inline float cos2pi (float x) { return sin2pi (x + 0.25f); }
 
@@ -68,6 +94,62 @@ inline float tanPade (float x)
 inline float decayCoef (float seconds, float rate) { return std::exp (-6.9077553f / (std::fmax (seconds, 1e-4f) * rate)); }
 // A one-pole low pass's coefficient for a corner at `hz`.
 inline float onePoleCoef (float hz, float rate) { return 1.0f - std::exp (-2.0f * pi * std::fmin (hz, 0.45f * rate) / rate); }
+
+// All these oscillators advance by a nonnegative, bounded step, even
+// when high MIDI notes carry the phase through several turns.
+inline float wrapPhase (float p)
+{
+#ifdef FOUNDRY_NEON
+    return p - (float) (uint32_t) p;
+#else
+    return p - std::floor (p);
+#endif
+}
+
+#ifdef FOUNDRY_NEON
+// sin2pi for two wrapped phases. With nearest rounding the middle
+// half folds to 0.5 - p, including above the half-cycle boundary.
+inline float32x2_t phaseSines (float32x2_t p)
+{
+    auto x = vbsl_f32 (vcgt_f32 (p, vdup_n_f32 (0.25f)), vsub_f32 (vdup_n_f32 (0.5f), p), p);
+    x = vbsl_f32 (vcge_f32 (p, vdup_n_f32 (0.75f)), vsub_f32 (p, vdup_n_f32 (1.0f)), x);
+    const auto t = vmul_n_f32 (x, 2.0f * pi);
+    const auto t2 = vmul_f32 (t, t);
+    auto y = vmla_n_f32 (vdup_n_f32 (sinC5), t2, sinC7);
+    y = vmla_f32 (vdup_n_f32 (sinC3), t2, y);
+    y = vmla_f32 (vdup_n_f32 (sinC1), t2, y);
+    return vmul_f32 (t, y);
+}
+#endif
+
+// Quantize the DAC word with the host's rounding direction, preserving
+// signed zero. At 2^23 the spacing of consecutive floats is exactly one.
+inline float roundWord (float x, [[maybe_unused]] bool nearestFlush)
+{
+#ifdef FOUNDRY_NEON
+    if (!nearestFlush)
+        return std::rint (x);
+    constexpr float unit = 0x1p23f;
+    if (std::fabs (x) >= unit)
+        return x;
+    const float bias = std::copysign (unit, x);
+    return std::copysign ((x + bias) - bias, x);
+#else
+    return std::rint (x);
+#endif
+}
+
+// Modulation can reverse a snare or bell oscillator. Correct truncation
+// towards zero before the subtraction, keeping floor's single rounding.
+inline float wrapModulatedPhase (float p)
+{
+#ifdef FOUNDRY_NEON
+    const float cycles = (float) (int32_t) p;
+    return p - (cycles > p ? cycles - 1.0f : cycles);
+#else
+    return p - std::floor (p);
+#endif
+}
 
 // --- Noise -------------------------------------------------------------------------------------------------------
 struct Noise
@@ -100,7 +182,11 @@ struct Svf
     float ic1 = 0.0f, ic2 = 0.0f;
     float a1 = 1.0f, a2 = 0.0f, a3 = 0.0f, k = 1.4142f;
 
-    static float gOf (float hz, float rate) { return tanPade (pi * clampf (hz, 10.0f, 0.4f * rate) / rate); }
+    // Preserve runtime rounding of the fixed-frequency filter coefficients.
+    static float gOf (float hz, float rate)
+    {
+        return tanPade (pi * std::fmin (std::fmax (hz, 10.0f), 0.4f * rate) / rate);
+    }
     void set (float g, float k_)
     {
         k = k_;

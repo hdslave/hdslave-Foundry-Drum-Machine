@@ -58,7 +58,13 @@ struct Engine
     double rate = 48000.0;
     int64_t now = 0;
 
+#ifdef FOUNDRY_NEON
+    // Offset successive queue heads by one cache line to avoid a four-set
+    // collision when simultaneous notes read all sixteen heads.
+    Hit queue[voiceCount][queueSize + 1];
+#else
     Hit queue[voiceCount][queueSize];
+#endif
     int queued[voiceCount] {};
     int64_t nextDue = INT64_MAX;
     uint32_t stoppedHits[voiceCount] {};
@@ -193,6 +199,10 @@ struct Engine
     {
         if (id < M::count)
         {
+#ifdef FOUNDRY_NEON
+            if (masterValid && !std::memcmp (&m[id], &value, sizeof value))
+                return;
+#endif
             m[id] = value;
             applyMaster();
             return;
@@ -590,14 +600,35 @@ struct Engine
         }
     }
 
+#ifdef FOUNDRY_NEON
+    // Keep one copy for all four buses. Each lane writes a different
+    // frame, with the scalar multiply/add order and no partial loads.
+    [[gnu::noinline]] static void mixBus (float* to, const float* src, int n, const float* ramp, float a, float b, bool vectorMix)
+    {
+        int i = 0;
+        if (vectorMix)
+        {
+            for (; i + 4 <= n; i += 4)
+            {
+                auto scale = vdupq_n_f32 (a);
+                if (a != b)
+                    scale = vmlaq_n_f32 (scale, vld1q_f32 (ramp + i), b - a);
+                const auto mix = vmlaq_f32 (vld1q_f32 (to + i), vld1q_f32 (src + i), scale);
+                vst1q_f32 (to + i, mix);
+            }
+        }
+        for (; i < n; ++i)
+            to[i] += src[i] * (a == b ? a : a + (b - a) * ramp[i]);
+    }
+#endif
+
     void chunk (float* left, float* right, int n, int phase)
     {
         static constexpr float ramp[tick] = { 1 / 16.f, 2 / 16.f, 3 / 16.f, 4 / 16.f, 5 / 16.f, 6 / 16.f, 7 / 16.f, 8 / 16.f,
                                               9 / 16.f, 10 / 16.f, 11 / 16.f, 12 / 16.f, 13 / 16.f, 14 / 16.f, 15 / 16.f, 1.f };
-        for (int i = 0; i < n; ++i)
-            mixL[i] = mixR[i] = revIn[i] = dlyIn[i] = key[i] = 0.0f;
         if (tickIdle)
         {
+            std::memset (key, 0, sizeof (float) * (size_t) n);
             gain = volume;
             gainFrames = 0;
             std::memset (left, 0, sizeof (float) * (size_t) n);
@@ -605,6 +636,13 @@ struct Engine
                 std::memset (right, 0, sizeof (float) * (size_t) n);
             return;
         }
+        for (int i = 0; i < n; ++i)
+            mixL[i] = mixR[i] = revIn[i] = dlyIn[i] = key[i] = 0.0f;
+#ifdef FOUNDRY_NEON
+        const bool vectorMix = n >= 4 && sh.neon;
+        const bool single = n == 1 && sh.neon;
+        auto frame = vdupq_n_f32 (0.0f);
+#endif
         const bool tickEnd = phase + n == tick;
         for (auto& v : voices)
         {
@@ -614,6 +652,11 @@ struct Engine
             // Each gain ramped across the tick, held, or nothing at all (most voices' sends): the same sums, the
             // work only where there is some.
             auto add = [&] (float* to, float a, float b) {
+#ifdef FOUNDRY_NEON
+                if (a == b && a == 0.0f)
+                    return;
+                mixBus (to, buf, n, ramp + phase, a, b, vectorMix);
+#else
                 if (a == b)
                 {
                     if (a != 0.0f)
@@ -623,15 +666,39 @@ struct Engine
                 }
                 for (int i = 0; i < n; ++i)
                     to[i] += buf[i] * (a + (b - a) * ramp[phase + i]);
+#endif
             };
-            add (mixL, v.g0[0], v.g1[0]);
-            add (mixR, v.g0[1], v.g1[1]);
-            add (revIn, v.g0[2], v.g1[2]);
-            add (dlyIn, v.g0[3], v.g1[3]);
+#ifdef FOUNDRY_NEON
+            // A one-frame slice has no adjacent samples. Use the four
+            // lanes for independent buses, retaining voice order.
+            if (single)
+            {
+                const auto a = vld1q_f32 (v.g0), b = vld1q_f32 (v.g1);
+                const auto gain = vmlaq_n_f32 (a, vsubq_f32 (b, a), ramp[phase]);
+                frame = vmlaq_n_f32 (frame, gain, buf[0]);
+            }
+            else
+#endif
+            {
+                add (mixL, v.g0[0], v.g1[0]);
+                add (mixR, v.g0[1], v.g1[1]);
+                add (revIn, v.g0[2], v.g1[2]);
+                add (dlyIn, v.g0[3], v.g1[3]);
+            }
+
             if (v.index == scVoice)
                 for (int i = 0; i < n; ++i)
                     key[i] = buf[i];
         }
+#ifdef FOUNDRY_NEON
+        if (single)
+        {
+            mixL[0] = vgetq_lane_f32 (frame, 0);
+            mixR[0] = vgetq_lane_f32 (frame, 1);
+            revIn[0] = vgetq_lane_f32 (frame, 2);
+            dlyIn[0] = vgetq_lane_f32 (frame, 3);
+        }
+#endif
         delay.process (dlyIn, mixL, mixR, revIn, n);
         reverb.process (revIn, mixL, mixR, n);
         auto filter = [] (Svf& svf, int mode, float x) {
@@ -645,7 +712,7 @@ struct Engine
             float l = mixL[i], r = mixR[i];
             if (compOn)
             {
-                const float peak = compKeyed ? std::fabs (key[i]) : std::fmax (std::fabs (l), std::fabs (r));
+                const float peak = compKeyed ? std::fabs (key[i]) : std::max (std::fabs (l), std::fabs (r));
                 compEnv += (peak - compEnv) * (peak > compEnv ? compAtk : compRel);
                 const float db = 6.0206f * log2Fast (compEnv + 1e-9f);
                 const float over = db - compThr;

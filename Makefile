@@ -78,7 +78,7 @@ clean:
 # SP-16. Bake the art with the build machine's compiler, then cross-compile the plug-in.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.1-sp16.1"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.1-sp16.2"' -Ithird_party/sp16plugins
 SP16_FONTS := assets/fonts/BarlowCondensed-BoldItalic.ttf assets/fonts/Barlow-SemiBold.ttf
 SP16_HEADERS := $(HEADERS) $(OUT)/sp16-art.h $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
@@ -115,4 +115,5 @@ sp16-test: sp16 $(OUT)/sp16-host $(OUT)/sp16-fingerprint
 	sp16-check-glibc $(OUT)/Foundry-sp16.clap
 	$(SP16_RUN) $(OUT)/sp16-host $(OUT)/Foundry-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap --audio
+	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap --sp16-neon
 	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap tests/fingerprint-sp16.txt > $(OUT)/sp16/fingerprint.log

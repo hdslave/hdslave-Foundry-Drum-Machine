@@ -35,6 +35,11 @@ struct Shared
     float kitDecay = 1.0f; // multiplies every decay
     float chokeCoef = 0.99f;
     double lfoBeats = 0.0; // where the LFOs are: the song's place playing, the engine's own clock stopped
+#ifdef FOUNDRY_NEON
+    bool neon = false;
+#else
+    static constexpr bool neon = false;
+#endif
     float duck = 0.0f;     // the side chain's envelope, 0..1
 };
 
@@ -82,6 +87,9 @@ struct Voice
 
     // The hit in hand.
     uint8_t model = 0;
+#ifdef FOUNDRY_NEON
+    int8_t cachedModel = -1;
+#endif
     float amp = 0.0f;      // the hit's strength: velocity, accent
     float hz = 0.0f;       // its main pitch, the LFO aside
     float lfoPitch = 1.0f; // the LFO's pitch multiplier
@@ -92,7 +100,11 @@ struct Voice
     float ph[6] {}, dt[6] {}, gain[6] {};
     float e[4] {}, ec[4] {};
     float penv = 0.0f, pcoef = 0.0f, bendMul = 0.0f, ratio = 1.0f;
+#ifdef FOUNDRY_NEON
+    float x[14] {}; // constants for the hit, through the metal envelope knee in x[13]
+#else
     float x[16] {}; // the type's constants for the hit
+#endif
     Svf f[6];
     float lp[2] {}, lpa[2] {};
     Noise noise, clickNoise; // clickNoise: the toms' Attack, apart so the rest's noise is the same without it
@@ -132,9 +144,13 @@ struct Voice
     // A hit inside the fade cut the tail: the tail's last output sample, easing out under the new hit (2 ms) instead
     // of stepping to nothing. lastOut is the voice's last output sample.
     float declick = 0.0f, declickCoef = 0.0f, lastOut = 0.0f;
-    // The mix: gains at the tick's start and end (ramped across it): left, right, reverb, delay, and the side-chain
-    // key (the voice before its Level and the ducking, so a muted voice still keys).
-    float g0[5] {}, g1[5] {};
+    // Four ramped buses. The side-chain key taps the voice directly before level and ducking.
+#ifdef FOUNDRY_NEON
+    static constexpr int mixGains = 4;
+#else
+    static constexpr int mixGains = 5;
+#endif
+    float g0[mixGains] {}, g1[mixGains] {};
     float levelDb = 1e9f, levelGain = 0.0f;      // the Level the gain was last worked out for
     float cutoffKnob = -1.0f, cutoffBase = 0.0f; // the Cutoff the filter's base was last worked out for
     float fltHz = -1.0f, fltK = -1.0f, fltRate = -1.0f; // the corner the shared filter was last set for (exact)
@@ -143,6 +159,14 @@ struct Voice
     bool inverse = false, ownMute = false;
     // Corners fixed in hertz, set from their 48 kHz coefficients for the rate in use (at 48 kHz those exactly).
     float couple = 0.0015f, coefRate = 48000.0f; // the 909 kick's output coupling (about 11.5 Hz)
+
+#ifdef FOUNDRY_NEON
+    // Cache only the static part of a strike. Pitch, LFO, velocity, the
+    // envelope state and the oscillator increments still update every hit.
+    float decayKnob = -1.0f, decayBase = 0.0f;
+    float filterDecay = -1.0f;
+    float metalSpread = -1.0f;
+#endif
 
     float slot (int k) const { return p[slotId (k)]; }
 
@@ -256,12 +280,12 @@ struct Voice
             levelDb = p[V::level], levelGain = dbGain (levelDb);
         float level = levelGain;
         if (target == lfoLevel)
-            level *= std::fmax (0.0f, 1.0f + 0.9f * lfo);
+            level *= higher (0.0f, 1.0f + 0.9f * lfo);
         const float pan = clampf (p[V::pan] + (target == lfoPan ? lfo : 0.0f), -1.0f, 1.0f);
         const float duck = 1.0f - p[V::duck] * sh.duck;
-        const float g[5] = { level * std::fmin (1.0f, 1.0f - pan) * duck, level * std::fmin (1.0f, 1.0f + pan) * duck,
+        const float g[] = { level * std::min (1.0f, 1.0f - pan) * duck, level * std::min (1.0f, 1.0f + pan) * duck,
                              level * duck * p[V::reverb], level * duck * p[V::delay], 1.0f };
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < mixGains; ++i)
         {
             g0[i] = fresh ? g[i] : g1[i];
             g1[i] = g[i];
@@ -285,7 +309,8 @@ struct Voice
 #endif
         model = (uint8_t) p[V::model];
         invRate = sh.invRate, rate = sh.rate;
-        if (rate != coefRate)
+        const bool changedRate = rate != coefRate;
+        if (changedRate)
         {
             coefRate = rate;
             couple = (float) (0.0015 * 48000.0 / (double) rate);
@@ -298,7 +323,17 @@ struct Voice
         const float decayMul = lfoTarget() == lfoDecay ? exp2Fast (1.5f * lfo) : 1.0f;
         const float semis = p[V::tune] + sh.kitTune + transpose;
         hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f));
+#ifdef FOUNDRY_NEON
+        const bool reuse = sh.neon;
+        if (!reuse || cachedModel != model || decayKnob != p[V::decay])
+        {
+            decayKnob = p[V::decay];
+            decayBase = decaySeconds (1.0f);
+        }
+        const float decay = decayBase * decayMul * sh.kitDecay;
+#else
         const float decay = decaySeconds (decayMul) * sh.kitDecay;
+#endif
         switch (type)
         {
             case Type::kick: hitKick (decay, sh); break;
@@ -314,7 +349,16 @@ struct Voice
         }
         // The shared chain.
         fenv = 1.0f;
+#ifdef FOUNDRY_NEON
+        if (!reuse || cachedModel < 0 || filterDecay != p[V::fltDecay] || changedRate)
+        {
+            filterDecay = p[V::fltDecay];
+            fenvTick = decayCoef (envMs (filterDecay) * 0.001f, sh.rate / (float) tick);
+        }
+        cachedModel = reuse ? model : -1;
+#else
         fenvTick = decayCoef (envMs (p[V::fltDecay]) * 0.001f, sh.rate / (float) tick);
+#endif
         const float attack = attackMs (p[V::attack]);
         if (attack > 0.05f && ! wasActive)
             attackPos = 0.0f, attackInc = 1000.0f / (attack * sh.rate);
@@ -347,9 +391,9 @@ struct Voice
             case Type::rim: alive = renderRim (out, n); break;
             case Type::snare: alive = renderSnare (out, n); break;
             case Type::clap: alive = renderClap (out, n); break;
-            case Type::tom: alive = renderTom (out, n); break;
-            case Type::hat: alive = renderMetal (out, n, false); break;
-            case Type::cymbal: alive = renderMetal (out, n, true); break;
+            case Type::tom: alive = renderTom (out, n, sh.neon); break;
+            case Type::hat: alive = renderMetal (out, n, false, sh.neon); break;
+            case Type::cymbal: alive = renderMetal (out, n, true, sh.neon); break;
             case Type::cowbell: alive = renderCowbell (out, n); break;
             case Type::clave: alive = renderClave (out, n); break;
             case Type::maraca: alive = renderMaraca (out, n); break;
@@ -424,7 +468,7 @@ struct Voice
             case Type::hat:
             case Type::cymbal:
                 for (int k = 0; k < 6; ++k)
-                    dt[k] = std::fmin (metalBase[k] * c, 0.3f); // a step under a cycle, even swung by XMod
+                    dt[k] = lower (metalBase[k] * c, 0.3f); // a step under a cycle, even swung by XMod
                 clockInc = 30000.0f * hz * lfoPitch / spec->hz[model] * invRate;
                 break;
             case Type::cowbell: dt[0] = c, dt[1] = c * ratio, dt[2] = c * x[6], dt[3] = c * x[5]; break;
@@ -507,7 +551,7 @@ struct Voice
             {
                 penv *= pcoef;
                 ph[0] += base * (1.0f + bendMul * penv);
-                ph[0] -= std::floor (ph[0]);
+                ph[0] = wrapPhase (ph[0]);
                 const float held = e[0] + e[3]; // (1 + t/tau) e^(-t/tau)
                 e[3] = ec[0] * (e[3] + x[5] * e[0]);
                 e[0] *= ec[0];
@@ -539,7 +583,7 @@ struct Voice
             float v = y * (1.0f + e[3]);
             e[3] *= ec[3];
             if (v < 0.0f)
-                v *= 1.0f + asym * std::fmin (1.0f, -v);
+                v *= 1.0f + asym * lower (1.0f, -v);
             if (! is808)
                 v += res[1].ring();
             lp[0] += (v - lp[0]) * lpa[0];
@@ -633,8 +677,8 @@ struct Voice
         bendMul = exp2Fast (pitchOct[model] * slot (5)) - 1.0f;
         pcoef = decayCoef (0.004f * std::pow (40.0f, slot (6)), sh.rate);
         penv = 1.0f;
-        x[0] = (model == m909 ? 0.75f : 0.55f) * std::fmin (1.0f, 1.0f - mix);
-        x[1] = model == m909 ? 0.55f * std::fmin (1.0f, 1.0f + mix) : (model == m808 ? 0.05f : 0.04f) * exp2Fast (3.0f * mix);
+        x[0] = (model == m909 ? 0.75f : 0.55f) * lower (1.0f, 1.0f - mix);
+        x[1] = model == m909 ? 0.55f * lower (1.0f, 1.0f + mix) : (model == m808 ? 0.05f : 0.04f) * exp2Fast (3.0f * mix);
         x[2] = slot (7);
         if (model == m909)
         {
@@ -700,11 +744,11 @@ struct Voice
             else
             {
                 ph[0] += fc;
-                ph[0] -= std::floor (ph[0]);
+                ph[0] = wrapPhase (ph[0]);
                 y1 = e[0] * shapedTriangle (ph[0], x[3], x[4]);
                 e[0] *= ec[0];
                 ph[1] += fc * ratio * (1.0f + 1.5f * x[2] * y1);
-                ph[1] -= std::floor (ph[1]);
+                ph[1] = wrapModulatedPhase (ph[1]);
                 y2 = e[3] * shapedTriangle (ph[1], x[3], x[4]);
                 e[3] *= ec[3];
             }
@@ -749,14 +793,14 @@ struct Voice
         x[6] = decayCoef (0.01f + 0.1f * slot (2), sh.rate);              // the last one
         e[0] = amp, ec[0] = burstsLeft > 0 ? x[5] : x[6];
         e[1] = 0.0f, ec[1] = decayCoef (decay, sh.rate);
-        x[0] = std::fmin (1.0f, 1.0f - slot (3)) * 1.6f;
-        x[1] = std::fmin (1.0f, 1.0f + slot (3)) * 1.2f;
+        x[0] = lower (1.0f, 1.0f - slot (3)) * 1.6f;
+        x[1] = lower (1.0f, 1.0f + slot (3)) * 1.2f;
         const float q = 1.2f + 3.5f * slot (5), size = slot (6);
         clapShift = size < 0.0f ? exp2Fast (-0.7f * size) : 1.0f;
         const float centre = hz * lfoPitch * clapShift;
         f[0].setHz (centre, 1.0f / q, sh.rate);
         f[1].setHz (centre * 0.55f, 1.0f / (0.7f * q), sh.rate);
-        x[2] = std::fmax (0.0f, size) * 1.2f;
+        x[2] = higher (0.0f, size) * 1.2f;
         lpa[0] = onePoleCoef (800.0f * std::pow (16.0f, slot (7)), sh.rate);
         lpa[1] = onePoleCoef (1500.0f, sh.rate);
         f[2].setHz (450.0f, 1.4f, sh.rate);
@@ -806,8 +850,8 @@ struct Voice
         const float pe = slot (3), pd = slot (4);
         ratio = 1.5f * exp2Fast (0.5f * slot (5));
         const float mix = slot (6);
-        x[0] = std::fmin (1.0f, 1.0f - mix);
-        x[1] = 0.8f * std::fmin (1.0f, 1.0f + mix);
+        x[0] = lower (1.0f, 1.0f - mix);
+        x[1] = 0.8f * lower (1.0f, 1.0f + mix);
         x[2] = slot (7);
         x[3] = 1.0f + 6.0f * slot (7);
         x[4] = 1.0f / tanhFast (x[3]);
@@ -852,7 +896,7 @@ struct Voice
         else if (tone > 0.0f)
             f[3].setHz (20.0f * exp2Fast (5.32f * tone), 0.9f, sh.rate);
     }
-    [[gnu::always_inline]] bool renderTom (float* out, int n)
+    [[gnu::always_inline]] bool renderTom (float* out, int n, [[maybe_unused]] bool vectorPhase)
     {
         const float base = hz * lfoPitch * invRate;
         const bool vco = model == m909, second = x[1] > 0.0f, shape = x[2] > 0.0f;
@@ -886,14 +930,29 @@ struct Voice
                     penv *= pcoef;
                     fc = base * (1.0f + bendMul * penv);
                 }
-                ph[0] += fc;
-                ph[0] -= std::floor (ph[0]);
-                ph[1] += fc * ratio;
-                ph[1] -= std::floor (ph[1]);
-                float w = sin2pi (ph[0]);
+                float w, w2;
+#ifdef FOUNDRY_NEON
+                if (vectorPhase)
+                {
+                    const float32x2_t detune = { 1.0f, ratio };
+                    auto p = vmla_n_f32 (vld1_f32 (ph), detune, fc);
+                    p = vsub_f32 (p, vcvt_f32_u32 (vcvt_u32_f32 (p)));
+                    vst1_f32 (ph, p);
+                    const auto waves = phaseSines (p);
+                    w = vget_lane_f32 (waves, 0);
+                    w2 = vget_lane_f32 (waves, 1);
+                }
+                else
+#endif
+                {
+                    ph[0] = wrapPhase (ph[0] + fc);
+                    ph[1] = wrapPhase (ph[1] + fc * ratio);
+                    w = sin2pi (ph[0]);
+                    w2 = sin2pi (ph[1]);
+                }
                 if (shape)
                     w += x[2] * (tanhFast (x[3] * w) * x[4] - w);
-                y = e[0] * (x[0] * w + x[1] * sin2pi (ph[1]));
+                y = e[0] * (x[0] * w + x[1] * w2);
                 e[0] *= ec[0];
             }
             const float nz = noise.next() * e[1];
@@ -940,24 +999,33 @@ struct Voice
     // 606 style: its own six oscillators through a band pass and a high pass in parallel, a swing VCA, a high pass.
     void hitMetal (float decay, const Shared& sh, bool cymbal)
     {
-        const float* set = metalHz[model];
-        float geo = 1.0f;
-        for (int k = 0; k < 6; ++k)
-            geo *= set[k];
-        geo = std::pow (geo, 1.0f / 6.0f);
         const float tone = slot (0), blend = slot (3), spread = 0.25f + 1.75f * slot (4);
+#ifdef FOUNDRY_NEON
+        if (!sh.neon || cachedModel != model || metalSpread != spread)
+#endif
+        {
+            const float* set = metalHz[model];
+            float geo = 1.0f;
+            for (int k = 0; k < 6; ++k)
+                geo *= set[k];
+            geo = std::pow (geo, 1.0f / 6.0f);
+            for (int k = 0; k < 6; ++k)
+                metalBase[k] = geo * std::pow (set[k] / geo, spread);
+#ifdef FOUNDRY_NEON
+            metalSpread = spread;
+#endif
+        }
         float sum = 0.0f;
         for (int k = 0; k < 6; ++k)
         {
-            metalBase[k] = geo * std::pow (set[k] / geo, spread);
             gain[k] = clampf (1.0f + 5.0f * blend - (float) k, 0.0f, 1.0f) * metalWeight[k];
             sum += gain[k];
-            dt[k] = std::fmin (metalBase[k] * hz * lfoPitch * invRate, 0.3f); // a step under a cycle, even swung by XMod
+            dt[k] = lower (metalBase[k] * hz * lfoPitch * invRate, 0.3f); // a step under a cycle, even swung by XMod
         }
         x[0] = 0.9f * slot (2);
         x[1] = slot (5);
         x[2] = clampf (slot (7) + metalNoise[model], 0.0f, 1.0f);
-        x[3] = 1.0f / std::fmax (sum, 1.0f);
+        x[3] = 1.0f / higher (sum, 1.0f);
         const float err = slot (6);
         e[0] = amp, ec[0] = decayCoef (decay, sh.rate);
         e[2] = 0.0f; // the 808 cymbal's top band (set below); in the others it must not keep the voice going
@@ -982,7 +1050,7 @@ struct Voice
             f[0].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone), 1.4f, sh.rate);
             f[3].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone), 1.4f, sh.rate);
             f[1].setHz (500.0f * std::pow (4.0f, slot (2) - 0.5f), 0.5f, sh.rate);
-            x[4] = cymbal ? 0.6f * std::fmax (0.0f, slot (1) + 0.5f) : 0.0f; // the body band's share
+            x[4] = cymbal ? 0.6f * higher (0.0f, slot (1) + 0.5f) : 0.0f; // the body band's share
             f[2].setHz (cymbal ? spec->aux : 14000.0f, 1.3f, sh.rate); // the DAC's low pass (the ride's brighter)
             f[4].setHz (13000.0f, 1.3f, sh.rate); // the ROM's band: nothing above half its 30 kHz clock
             lp[0] = lp[1] = 0.0f;                 // the words either side of now
@@ -992,7 +1060,8 @@ struct Voice
         quant = exp2Fast (11.0f - 7.0f * err);
         holdLen = 1 + (int32_t) (err * 3.0f);
         x[7] = swingDrive[model];
-        x[8] = 1.0f / (2.0f * std::sin (pi * std::fmin (7000.0f, 0.4f * sh.rate) * invRate)); // the differentiator's gain at 7 kHz
+        // Keep the 7 kHz differentiator coefficient rounded at the host's precision.
+        x[8] = 1.0f / (2.0f * std::sin (pi * std::fmin (7000.0f, 0.4f * sh.rate) * invRate));
         const float shift = exp2Fast (1.2f * (cymbal ? 0.0f : tone));
         if (model == m808)
         {
@@ -1030,12 +1099,39 @@ struct Voice
     }
 
     // The six oscillators and what is added to them, one sample.
-    [[gnu::always_inline]] float metal()
+    [[gnu::always_inline]] float metal ([[maybe_unused]] bool vectorPhase)
     {
         float sum = 0.0f, o[6];
         const float xmod = x[0], duty = model == m808 ? 0.4798f : 0.5f;
         if (xmod == 0.0f)
         {
+#ifdef FOUNDRY_NEON
+            // Only the lanes straddling an edge need a division. ARMv7
+            // has no vector divide, so evaluate the exact BLEP there and
+            // advance the six independent phases in groups of four and two.
+            for (int k = 0; k < 6; ++k)
+            {
+                o[k] = rectAt (ph[k], dt[k], duty);
+                sum += gain[k] * o[k];
+            }
+            if (vectorPhase)
+            {
+                const auto one = vdupq_n_f32 (1.0f);
+                const auto a = vaddq_f32 (vld1q_f32 (ph), vld1q_f32 (dt));
+                const auto b = vadd_f32 (vld1_f32 (ph + 4), vld1_f32 (dt + 4));
+                const auto one2 = vget_low_f32 (one);
+                const auto wrap4 = vbslq_f32 (vcgeq_f32 (a, one), one, vdupq_n_f32 (0.0f));
+                const auto wrap2 = vbsl_f32 (vcge_f32 (b, one2), one2, vdup_n_f32 (0.0f));
+                vst1q_f32 (ph, vsubq_f32 (a, wrap4));
+                vst1_f32 (ph + 4, vsub_f32 (b, wrap2));
+            }
+            else
+                for (int k = 0; k < 6; ++k)
+                {
+                    ph[k] += dt[k];
+                    ph[k] -= ph[k] >= 1.0f ? 1.0f : 0.0f;
+                }
+#else
             // No cross-modulation: each oscillator runs on its own (its step exactly dt, its phase never below 0),
             // so the six are worked out four at a time.
             const f4 one = { 1.0f, 1.0f, 1.0f, 1.0f }, none = {};
@@ -1050,6 +1146,7 @@ struct Voice
             o[0] = va[0], o[1] = va[1], o[2] = va[2], o[3] = va[3], o[4] = vb[0], o[5] = vb[1];
             for (int k = 0; k < 6; ++k)
                 sum += gain[k] * o[k];
+#endif
             prevOsc = o[5];
         }
         else
@@ -1060,7 +1157,13 @@ struct Voice
                 const float d = dt[k] * (1.0f + xmod * prev);
                 const float v = rectAt (ph[k], d, duty);
                 ph[k] += d;
+#ifdef FOUNDRY_NEON
+                // dt <= 0.3 and XMod <= 0.9. The increment is positive
+                // and below one cycle, so only one wrap is possible.
+                ph[k] -= ph[k] >= 1.0f ? 1.0f : 0.0f;
+#else
                 ph[k] -= std::floor (ph[k]); // back into [0, 1) from either side, whatever XMod swung the step to
+#endif
                 prev = v;
                 o[k] = v;
                 sum += gain[k] * v;
@@ -1075,14 +1178,14 @@ struct Voice
         return m;
     }
 
-    [[gnu::always_inline]] bool renderMetal (float* out, int n, bool cymbal)
+    [[gnu::always_inline]] bool renderMetal (float* out, int n, bool cymbal, bool vectorPhase)
     {
         const float level = cymbal ? cymGain[model] : hatGain[model];
         if (model == m909)
         {
             for (int i = 0; i < n; ++i)
             {
-                const float m = metal();
+                const float m = metal (vectorPhase);
                 float s = f[3].hp (f[0].hp (m));
                 if (x[4] > 0.0f)
                     s += x[4] * f[1].bp (m);
@@ -1091,9 +1194,9 @@ struct Voice
                 clock += clockInc;
                 if (clock >= 1.0f)
                 {
-                    clock -= std::floor (clock);
+                    clock = wrapPhase (clock);
                     lp[0] = lp[1];
-                    lp[1] = std::rint (clampf (s, -1.0f, 1.0f) * quant) / quant;
+                    lp[1] = roundWord (clampf (s, -1.0f, 1.0f) * quant, vectorPhase) / quant;
                 }
                 // The DAC's output between its words: a staircase read at the host's rate would fold its images into
                 // the mids; the machine's are ultrasonic and its low pass takes them, so here the words are joined.
@@ -1109,10 +1212,10 @@ struct Voice
         const bool grit = x[6] > 0.0f, is808 = model == m808;
         for (int i = 0; i < n; ++i)
         {
-            const float m = metal();
+            const float m = metal (vectorPhase);
             float y;
             const float kneeAt = x[12], kneeGain = x[13];
-            const float g0 = std::fmax (0.0f, e[0] - kneeAt) * kneeGain;
+            const float g0 = higher (0.0f, e[0] - kneeAt) * kneeGain;
             if (is808 && ! cymbal)
             {
                 const float h = f[1].hp (g0 * tanhFast (drive * f[0].bp (m)));
@@ -1123,7 +1226,7 @@ struct Voice
             else if (is808)
             {
                 const float low = tanhFast (drive * f[0].bp (m)), high = tanhFast (drive * f[1].bp (m));
-                const float g1 = std::fmax (0.0f, e[1] - kneeAt) * kneeGain;
+                const float g1 = higher (0.0f, e[1] - kneeAt) * kneeGain;
                 const float top = f[4].hp (e[2] * high);
                 lp[0] += (top - lp[0]) * lpa[0];
                 y = x[9] * f[2].hp (g0 * low) + x[10] * f[3].hp (g1 * high) + x[11] * (top - lp[0]);
@@ -1150,8 +1253,8 @@ struct Voice
             }
             out[i] = y;
         }
-        return e[0] > std::fmax (silent, x[12]) || (!is808 && e[1] > silent)
-            || (cymbal && is808 && (e[1] > std::fmax (silent, x[12]) || e[2] > silent));
+        return e[0] > higher (silent, x[12]) || (!is808 && e[1] > silent)
+            || (cymbal && is808 && (e[1] > higher (silent, x[12]) || e[2] > silent));
     }
 
     // --- Cowbell --------------------------------------------------------------------------------------------------
@@ -1163,14 +1266,14 @@ struct Voice
         static constexpr float ratios[] = { 1.4815f, 1.4957f, 1.507f }, band[] = { 1000.0f, 1200.0f, 1400.0f };
         ratio = ratios[model] * exp2Fast (0.3f * slot (0));
         const float mix = slot (1);
-        x[0] = std::fmin (1.0f, 1.0f - mix);
-        x[1] = std::fmin (1.0f, 1.0f + mix);
+        x[0] = lower (1.0f, 1.0f - mix);
+        x[1] = lower (1.0f, 1.0f + mix);
         x[2] = 0.5f * slot (2);
         x[3] = slot (4);
         x[4] = slot (5);
         x[5] = slot (3);
         x[6] = exp2Fast (slot (6) * (1.0f / 12.0f));
-        x[7] = std::fmin (1.0f, std::fabs (slot (6)) * 2.0f);
+        x[7] = lower (1.0f, std::fabs (slot (6)) * 2.0f);
         const float c = hz * lfoPitch * invRate;
         dt[0] = c, dt[1] = c * ratio, dt[2] = c * x[6], dt[3] = c * x[5];
         f[0].setHz (band[model] * 0.9f * exp2Fast (slot (7)), 0.67f, sh.rate);
@@ -1182,7 +1285,7 @@ struct Voice
         const float sq = rectAt (ph[k], d, model == m808 ? 0.4798f : 0.5f);
         const float w = shape > 0.0f ? sq + shape * (sin2pi (ph[k]) - sq) : sq;
         ph[k] += d;
-        ph[k] -= std::floor (ph[k]);
+        ph[k] = wrapModulatedPhase (ph[k]);
         return w;
     }
     [[gnu::always_inline]] bool renderCowbell (float* out, int n)
@@ -1195,7 +1298,7 @@ struct Voice
             {
                 const float mod = sin2pi (ph[3]) + x[3] * noise.next();
                 ph[3] += dt[3];
-                ph[3] -= std::floor (ph[3]); // whole cycles: the step can pass one at the Keys voice's top
+                ph[3] = wrapPhase (ph[3]); // whole cycles: the step can pass one at the Keys voice's top
                 fm = 1.0f + x[2] * mod;
             }
             const float a = bellOsc (0, dt[0] * fm, x[4]), b = bellOsc (1, dt[1] * fm, x[4]);
@@ -1340,7 +1443,7 @@ struct Voice
             float g = 1.0f;
             if (attackInc > 0.0f)
             {
-                attackPos = std::fmin (1.0f, attackPos + attackInc);
+                attackPos = lower (1.0f, attackPos + attackInc);
                 g = attackPos;
                 if (attackPos >= 1.0f)
                     attackInc = 0.0f;

@@ -439,7 +439,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Version `0.7.1-sp16.1` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Version `0.7.1-sp16.2` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -449,11 +449,47 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.1.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.2.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
 `build/preview/data/driftos/Plugins/Foundry.clap` in its own data directory. The MPC build stays at `build/Foundry.clap`.
+
+### SP-16 audio and cost
+
+On ARMv7, the audio callback checks for round-to-nearest with flush-to-zero. Under those settings NEON
+runs the paired 909 tom oscillators, advances independent metal phases, modulates four reverb lines at a time
+and mixes four samples per bus. A one-frame interval uses the four lanes for the left, right, reverb and delay
+buses. Short tails use scalar math. Cross-modulated metal oscillators remain in order and the band-limited
+edges use full division. The plug-in leaves the host's floating-point controls alone.
+
+With the GCC 11 build, Cortex-A9 QEMU and 64-frame callbacks at 44.1 kHz, retriggering all 16 pads twice
+12 samples apart in Techno 909 took **668,466 guest instructions** at the peak, down from 1,632,398
+in `0.7.1-sp16.1`. For the same block, two guest stack layouts gave the following results with a warm
+32 KiB, four-way LRU model per cache and 32-byte lines. Each pair shows the two layouts in order.
+
+| Retrigger callback | sp16.1 | sp16.2 |
+| --- | ---: | ---: |
+| Distinct data lines | 923 / 921 | 915 / 914 |
+| L1 data misses | 705 / 702 | 600 / 599 |
+| L1 instruction misses | 2,421 / 2,421 | 1,876 / 1,876 |
+
+A longer passage with 64 double retriggers peaked at 673,901 guest instructions, down from 1,644,609.
+Cache results vary by patch. Rapid pan changes can raise data misses, and the Big Room test raised
+instruction misses. These counts describe the emulated workload. Timing and listening on the unit are pending.
+
+The ARMv7 binaries used for the comparison have these SHA-256 digests.
+
+| Build | SHA-256 |
+| --- | --- |
+| `0.7.1-sp16.1` | `0e1462a905a7ead336d87abde6c8164d399c49a7b77dd191f763b40d8dcd90e6` |
+| `0.7.1-sp16.2` | `cecfd15971530d6dc0e455ba0f2f9892eb3fab17b97fdedfecad8f0641e4658b` |
+
+`make sp16-test` includes the normal ARM fingerprints and an additional render with DriftOS's rounding
+and flush settings. The latter checks nine block lengths against the original ARM build, including
+repeated strikes, model changes, modulation and automation.
+
+### SP-16 artwork and validation
 
 The [SP-16 wordmark](assets/sp16/foundry.svg) is drawn with paths. The build packs its [320 × 40 PNG](assets/sp16/foundry.png) into the plug-in. After editing the SVG, regenerate the PNG with Node and Sharp using the command below. Ordinary builds use the included PNG directly.
 
@@ -475,7 +511,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.1.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.2.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.

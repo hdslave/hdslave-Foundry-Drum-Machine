@@ -25,6 +25,9 @@ struct Reverb
     float dampA = 0.5f, lowState = 0.0f, lowA = 0.01f, modDepth = 0.0f, level = 0.5f;
     int quiet = 0, sleepAfter = 1;
     bool asleep = true;
+#ifdef FOUNDRY_NEON
+    bool vectorMod = false;
+#endif
     float rate = 48000.0f;
 
     void prepare (float sampleRate)
@@ -85,6 +88,36 @@ struct Reverb
         level = lvl;
     }
 
+#ifdef FOUNDRY_NEON
+    void modulation (float* offset)
+    {
+        static_assert (lines % 4 == 0, "The NEON path processes four delay lines at a time");
+        const auto one = vdupq_n_f32 (1.0f);
+        for (int i = 0; i < lines; i += 4)
+        {
+            auto p = vaddq_f32 (vld1q_f32 (modPh + i), vld1q_f32 (modInc + i));
+            p = vsubq_f32 (p, vbslq_f32 (vcgeq_f32 (p, one), one, vdupq_n_f32 (0.0f)));
+            vst1q_f32 (modPh + i, p);
+            const auto length = vcvtq_f32_s32 (vld1q_s32 (len + i));
+            if (modDepth == 0.0f)
+            {
+                vst1q_f32 (offset + i, length);
+                continue;
+            }
+            // sin2pi on a wrapped phase. Fold the middle half directly.
+            auto x = vbslq_f32 (vcgtq_f32 (p, vdupq_n_f32 (0.25f)), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
+            x = vbslq_f32 (vcgeq_f32 (p, vdupq_n_f32 (0.75f)), vsubq_f32 (p, one), x);
+            const auto t = vmulq_n_f32 (x, 2.0f * pi);
+            const auto t2 = vmulq_f32 (t, t);
+            auto y = vmlaq_n_f32 (vdupq_n_f32 (sinC5), t2, sinC7);
+            y = vmlaq_f32 (vdupq_n_f32 (sinC3), t2, y);
+            y = vmlaq_f32 (vdupq_n_f32 (sinC1), t2, y);
+            const auto swing = vmlaq_f32 (one, t, y);
+            vst1q_f32 (offset + i, vmlaq_n_f32 (length, swing, modDepth * 0.5f));
+        }
+    }
+#endif
+
     // Adds the reverb of `in` (n samples) to left and right. Asleep, it wakes on the first sample sent; it falls
     // asleep on the sample its tail has been silent long enough.
     void process (const float* in, float* left, float* right, int n)
@@ -121,15 +154,20 @@ struct Reverb
                 apW[a] = apW[a] + 1 == apSize[a] ? 0 : apW[a] + 1;
                 v = y;
             }
-            // The lines' read points, each swung by its LFO: one loop of their own, which the compiler runs four
-            // lines at a time (the same operations, so the same result).
             float offset[lines];
-            for (int i = 0; i < lines; ++i)
+#ifdef FOUNDRY_NEON
+            if (vectorMod)
+                modulation (offset);
+            else
+#endif
             {
-                modPh[i] += modInc[i];
-                modPh[i] -= modPh[i] >= 1.0f ? 1.0f : 0.0f;
-                // At Mod 0 the swing is exactly nothing; the phases still run, so Mod turned up later is as it was.
-                offset[i] = modDepth == 0.0f ? (float) len[i] : (float) len[i] + modDepth * 0.5f * (1.0f + sin2pi (modPh[i]));
+                for (int i = 0; i < lines; ++i)
+                {
+                    modPh[i] += modInc[i];
+                    modPh[i] -= modPh[i] >= 1.0f ? 1.0f : 0.0f;
+                    // At Mod 0 the swing is exactly nothing; the phases still run, so Mod turned up later is as it was.
+                    offset[i] = modDepth == 0.0f ? (float) len[i] : (float) len[i] + modDepth * 0.5f * (1.0f + sin2pi (modPh[i]));
+                }
             }
             float d[lines], sum = 0.0f;
             for (int i = 0; i < lines; ++i)

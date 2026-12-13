@@ -528,10 +528,31 @@ struct FlushDenormals
 #endif
 };
 
+#ifdef FOUNDRY_NEON
+// Hosts may repeat a knob at every frame. Look ahead only through exact
+// repeats of the current engine value. Leave every event in the queue for
+// handle() to publish in order, before the next effective change.
+inline bool repeatsValue (const Plugin& p, const clap_event_header* e)
+{
+    if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE ||
+        e->size < sizeof (clap_event_param_value))
+        return false;
+    const auto* v = reinterpret_cast<const clap_event_param_value*> (e);
+    const int i = paramIndex (v->param_id);
+    if (i < 0)
+        return false;
+    const float value = clampParam (table().rows[i], (float) v->value);
+    return !std::memcmp (&value, &p.applied[i], sizeof value);
+}
+#endif
+
 clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process* process)
 {
     auto& p = of (plugin);
     [[maybe_unused]] FlushDenormals flush;
+#ifdef FOUNDRY_NEON
+    p.engine.sh.neon = p.engine.reverb.vectorMod = neonAudioMode();
+#endif
     const uint32_t frames = process->frames_count;
     if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1)
         return CLAP_PROCESS_ERROR;
@@ -582,8 +603,13 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         }
         if (!done) p.auditions.take (audition);
         uint32_t until = frames;
-        if (next < count)
-            until = std::min<uint32_t> (frames, std::max<uint32_t> (in->get (in, next)->time, done + 1));
+        uint32_t boundary = next;
+#ifdef FOUNDRY_NEON
+        while (boundary < count && repeatsValue (p, in->get (in, boundary)))
+            ++boundary;
+#endif
+        if (boundary < count)
+            until = std::min<uint32_t> (frames, std::max<uint32_t> (in->get (in, boundary)->time, done + 1));
         p.engine.render (left + done, right ? right + done : nullptr, until - done, keyL ? keyL + done : nullptr, keyR ? keyR + done : nullptr);
         done = until;
     }
