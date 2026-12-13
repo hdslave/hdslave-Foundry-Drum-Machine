@@ -356,6 +356,55 @@ int sp16NeonChecks()
         }
     }
     std::printf ("SP-16 timing: 6 block sizes, %d changed\n", failures - beforeTiming);
+
+    // Reference from 0.7.1-sp16.4. The first block is replayed after
+    // reset. Reassign layers between hits, including a self-link, and
+    // wake a choked layer while its old tail is still fading.
+    Scenario layers {};
+    layers.rate = 44100.0;
+    layers.seconds = 0.42;
+    layers.values = { { "CH Link", 1 }, { "LT Link", 1 }, { "LT Model", 1 },
+                      { "CH Model", 1 }, { "CH XMod", 1 }, { "CH Tune", 24 },
+                      { "CH Nudge", 0.65 }, { "LT Pan", -0.75 } };
+    auto layerHit = [&] (unsigned frame, int voice, int id) {
+        layers.events.push_back ({ frame, Event::noteOn, "", (double) padKey (voice), 0.9, id });
+    };
+    auto layerEdit = [&] (unsigned frame, const char* name, double value) {
+        layers.events.push_back ({ frame, Event::param, name, value });
+    };
+    layerHit (0, 0, 1);
+    layerHit (193, 0, 2);
+    layerEdit (220, "CH Link", 3);
+    layerEdit (221, "LT Link", 5);
+    layerHit (233, 0, 3);
+    layerHit (267, 2, 4);
+    layers.events.push_back ({ 309, Event::choke, "", (double) padKey (2), 0, 4 });
+    layerEdit (319, "LT Link", 3);
+    layerEdit (320, "LT Pan", 0.45);
+    layerHit (321, 2, 5);
+    layerEdit (329, "LT Detune", 0.83);
+    layerHit (330, 2, 6);
+    layerEdit (480, "CH XMod", 0);
+    layerEdit (481, "CH Model", 2);
+    layerHit (485, 2, 7);
+    layerEdit (619, "CH Link", 0);
+    layerEdit (620, "LT Link", 0);
+    layerHit (631, 2, 8);
+    layers.events.push_back ({ 709, Event::choke, "", -1.0, 0, -1 });
+    layerEdit (9000, "LT Link", 1);
+    layerHit (9001, 0, 9);
+    const int beforeLayers = failures;
+    for (unsigned block : { 1, 7, 16, 37, 64, 128 })
+    {
+        layers.block = block;
+        const uint64_t hash = render (layers, nullptr, true);
+        if (hash != 0xef1d4a52d078aaf3ull)
+        {
+            std::fprintf (stderr, "SP-16 layers: block %u produced %016llx\n", block, (unsigned long long) hash);
+            ++failures;
+        }
+    }
+    std::printf ("SP-16 layers: 6 block sizes, %d changed\n", failures - beforeLayers);
     return failures;
 }
 #endif

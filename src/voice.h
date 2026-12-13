@@ -188,7 +188,7 @@ struct Voice
     // envelope state and the oscillator increments still update every hit.
     float decayKnob = -1.0f, decayBase = 0.0f;
     float filterDecay = -1.0f;
-    float lastDecay = -1.0f, lastKitDecay = -1.0f;
+    float lastDecay = -1.0f, lastKitDecay = -1.0f, lastSemis = 0.0f;
 #endif
 
     float slot (int k) const { return p[slotId (k)]; }
@@ -314,8 +314,8 @@ struct Voice
             g1[i] = g[i];
         }
 #ifdef FOUNDRY_NEON
-        // A parameter write invalidates this, and a strike always runs
-        // control. Finish the last gain ramp before parking a static tick.
+        // A voice edit invalidates this. Until then, a settled gain
+        // ramp with no modulation can also be reused on a retrigger.
         steadyControl = sh.neon && !filterMode && p[V::duck] == 0.0f
             && (target == lfoOff || p[V::lfoDepth] == 0.0f)
             && (fresh || !std::memcmp (g0, g1, sizeof g0));
@@ -363,8 +363,14 @@ struct Voice
         lfoPitch = lfoTarget() == lfoTune ? exp2Fast (lfo) : 1.0f;
         const float decayMul = lfoTarget() == lfoDecay ? exp2Fast (1.5f * lfo) : 1.0f;
         const float semis = p[V::tune] + sh.kitTune + transpose;
-        hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f));
 #ifdef FOUNDRY_NEON
+        // hz excludes the LFO. The model and the combined pitch below
+        // are the inputs from the last actual calculation.
+        if (!sh.neon || cachedModel != model || lastSemis != semis)
+        {
+            lastSemis = semis;
+            hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f), sh.neon);
+        }
         const bool reuse = sh.neon;
         if (!reuse || cachedModel != model || decayKnob != p[V::decay])
         {
@@ -381,6 +387,7 @@ struct Voice
         lastDecay = decay;
         lastKitDecay = sh.kitDecay;
 #else
+        hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f));
         const float decay = decaySeconds (decayMul) * sh.kitDecay;
 #endif
         switch (type)
@@ -422,6 +429,12 @@ struct Voice
             attackPos = 1.0f, attackInc = 0.0f;
         gateLeft = p[V::gate] > 0.0f ? (int64_t) (gateMs (p[V::gate]) * 0.001f * sh.rate) : -1;
         active = true;
+#ifdef FOUNDRY_NEON
+        // A settled gain ramp with no duck, active LFO or filter
+        // survives retriggers. Edits force a fresh control update.
+        if (sh.neon && steadyControl)
+            return;
+#endif
         control (sh, ! wasActive);
     }
 
@@ -947,19 +960,24 @@ struct Voice
     void hitTom (float decay, const Shared& sh)
     {
         const float pe = slot (3), pd = slot (4);
-        ratio = 1.5f * exp2Fast (0.5f * slot (5));
-        const float mix = slot (6);
-        x[0] = lower (1.0f, 1.0f - mix);
-        x[1] = 0.8f * lower (1.0f, 1.0f + mix);
-        x[2] = slot (7);
-        x[3] = 1.0f + 6.0f * slot (7);
-        x[4] = 1.0f / tanhFast (x[3]);
+        if (!sameCircuit)
+        {
+            ratio = 1.5f * exp2Fast (0.5f * slot (5));
+            const float mix = slot (6);
+            x[0] = lower (1.0f, 1.0f - mix);
+            x[1] = 0.8f * lower (1.0f, 1.0f + mix);
+            x[2] = slot (7);
+            x[3] = 1.0f + 6.0f * slot (7);
+            x[4] = 1.0f / tanhFast (x[3]);
+        }
         if (model == m909)
         {
             res[0].clear(), res[1].clear(); // as the kick's: the networks rest here, so they start empty back there
-            bendMul = exp2Fast (1.4f * pe) - 1.0f;
             if (!sameCircuit)
+            {
+                bendMul = exp2Fast (1.4f * pe) - 1.0f;
                 pcoef = decayCoef (0.02f * std::pow (30.0f, pd), sh.rate);
+            }
             penv = 1.0f;
             ph[0] = ph[1] = 0.0f;
             e[0] = amp;
@@ -1247,16 +1265,32 @@ struct Voice
         }
     }
 
+#ifdef FOUNDRY_NEON
+    // Share the division and edge polynomials across the six oscillators.
+    [[gnu::noinline]] static float metalEdge (float phase, float step, float duty)
+    {
+        return rectAt (phase, step, duty);
+    }
+#endif
     [[gnu::always_inline]] static float metalRect (float phase, float step, float duty)
     {
 #ifdef FOUNDRY_NEON
         // A typical sample is outside both edge windows. The margin
         // includes the rounding in phase + 1 - duty and the wrap.
-        const float near = std::min (phase, 1.0f - phase);
-        if (std::min (near, std::fabs (phase - duty)) > step + 0x1p-21f)
+        const float margin = step + 0x1p-21f;
+        if (duty == 0.5f)
+        {
+            // Both plateaus are a quarter cycle wide on either side
+            // of their centres. Fold the second onto the first.
+            if (std::fabs (std::fabs (phase - 0.5f) - 0.25f) < 0.25f - margin)
+                return phase < 0.5f ? 1.0f : -1.0f;
+        }
+        else if (std::min (std::min (phase, 1.0f - phase), std::fabs (phase - duty)) > margin)
             return phase < duty ? 1.0f : -1.0f;
-#endif
+        return metalEdge (phase, step, duty);
+#else
         return rectAt (phase, step, duty);
+#endif
     }
 
     // The six oscillators and what is added to them, one sample.
@@ -1339,7 +1373,13 @@ struct Voice
         return m;
     }
 
-    [[gnu::always_inline]] bool renderMetal (float* out, int n, bool cymbal, bool vectorPhase)
+#ifdef FOUNDRY_NEON
+    // Keep a single copy for the hats and cymbals on ARMv7.
+    [[gnu::noinline]]
+#else
+    [[gnu::always_inline]]
+#endif
+    bool renderMetal (float* out, int n, bool cymbal, bool vectorPhase)
     {
         const float level = cymbal ? cymGain[model] : hatGain[model];
         if (model == m909)

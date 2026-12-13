@@ -65,6 +65,13 @@ struct Engine
 #else
     Hit queue[voiceCount][queueSize];
 #endif
+#ifdef FOUNDRY_NEON
+    // One bit per layer. Parameter edits are infrequent compared to
+    // scanning the Link control of every voice on every note.
+    static_assert (voiceCount <= 16);
+    uint16_t layers[voiceCount] {};
+    unsigned activeMask = 0; // includes choked voices until render finishes draining them
+#endif
     int queued[voiceCount] {};
     int64_t nextDue = INT64_MAX;
     uint32_t stoppedHits[voiceCount] {};
@@ -177,6 +184,9 @@ struct Engine
         anchorBeats = playBar = 0.0;
         playing = tickIdle = false;
         notes = 0;
+#ifdef FOUNDRY_NEON
+        activeMask = 0; // Link settings survive reset with the other parameters.
+#endif
         origin = {};
         sh.duck = 0.0f;
         gain = volume;
@@ -222,6 +232,14 @@ struct Engine
             if (((off >= V::slot0 && off < V::bendType) || off >= V::slot8)
                 && std::memcmp (&voices[v].p[off], &value, sizeof value))
                 voices[v].cachedModel = -1;
+            if (off == V::link)
+            {
+                const int old = (int) voices[v].p[off] - 1, target = (int) value - 1;
+                if ((unsigned) old < voiceCount)
+                    layers[old] &= ~(1u << v);
+                if ((unsigned) target < voiceCount && (unsigned) target != v)
+                    layers[target] |= 1u << v;
+            }
             voices[v].steadyControl = false;
 #endif
             voices[v].p[off] = value;
@@ -405,9 +423,15 @@ struct Engine
             softer = chance (v, beats, 2);
         }
         hitVoice (v, velocity, transpose, note, late, softer, audition);
+#ifdef FOUNDRY_NEON
+        // Take the lowest bit first to preserve layer and mix order.
+        for (unsigned mask = layers[v]; mask; mask &= mask - 1)
+            hitVoice (__builtin_ctz (mask), velocity, transpose, note, late, softer, audition);
+#else
         for (int u = 0; u < voiceCount; ++u)
             if (u != v && (int) voices[u].p[V::link] == v + 1)
                 hitVoice (u, velocity, transpose, note, late, softer, audition);
+#endif
     }
 
     // The bar a place in the song is in, counted from its top. A note a hair before a bar line (a host that puts
@@ -558,7 +582,7 @@ struct Engine
             while (n < queued[v] && queue[v][n].due <= now)
                 ++n;
             due[v] = n;
-            pick[v] = strongest (v, n, true, 0);
+            pick[v] = n == 1 ? 0 : strongest (v, n, true, 0);
         }
         uint32_t firing = 0;
         for (int v = 0; v < voiceCount; ++v)
@@ -576,6 +600,9 @@ struct Engine
             if (pick[v] >= 0)
                 firing |= 1u << v;
         }
+#ifdef FOUNDRY_NEON
+        activeMask |= firing;
+#endif
         for (int v = 0; v < voiceCount; ++v)
         {
             if (pick[v] >= 0)
@@ -604,15 +631,18 @@ struct Engine
             return;
 #endif
         sh.lfoBeats = lfoBeats();
+#ifdef FOUNDRY_NEON
+        for (unsigned mask = activeMask; mask; mask &= mask - 1)
+        {
+            Voice& v = voices[__builtin_ctz (mask)];
+            if (!sh.neon || !v.steadyControl)
+                v.control (sh, false);
+        }
+#else
         for (auto& v : voices)
             if (v.active)
-            {
-#ifdef FOUNDRY_NEON
-                if (sh.neon && v.steadyControl)
-                    continue;
-#endif
                 v.control (sh, false);
-            }
+#endif
     }
 
     // --- Rendering ------------------------------------------------------------------------------------------------
@@ -702,11 +732,22 @@ struct Engine
         auto frame = vdupq_n_f32 (0.0f);
 #endif
         const bool tickEnd = phase + n == tick;
+#ifdef FOUNDRY_NEON
+        for (unsigned mask = activeMask; mask; mask &= mask - 1)
+        {
+            const int index = __builtin_ctz (mask);
+            Voice& v = voices[index];
+#else
         for (auto& v : voices)
         {
             if (! v.active)
                 continue;
+#endif
             v.render (buf, n, sh, tickEnd);
+#ifdef FOUNDRY_NEON
+            if (!v.active)
+                activeMask &= ~(1u << index);
+#endif
             // Each gain ramped across the tick, held, or nothing at all (most voices' sends): the same sums, the
             // work only where there is some.
             auto add = [&] (float* to, float a, float b) {
@@ -824,9 +865,14 @@ struct Engine
     // cleared, so skipping the tick and rendering it would come out the same.
     bool quietNow()
     {
+#ifdef FOUNDRY_NEON
+        if (activeMask)
+            return false;
+#else
         for (const auto& v : voices)
             if (v.active)
                 return false;
+#endif
         if (switchLeft || !reverb.asleep || !delay.asleep || compEnv > 1e-9f)
             return false;
         for (const auto& f : afx)
@@ -839,9 +885,14 @@ struct Engine
 
     bool idle() const
     {
+#ifdef FOUNDRY_NEON
+        if (activeMask)
+            return false;
+#else
         for (const auto& v : voices)
             if (v.active)
                 return false;
+#endif
         return nextDue == INT64_MAX && reverb.asleep && delay.asleep;
     }
 };
