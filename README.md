@@ -404,12 +404,19 @@ saved state formats are unchanged. Supported sample rates are 8–768 kHz.
 
 A ringing voice filter and Bend's DC blocker now decay after the source stops. Short 606 open hats retain their burst
 and short 909 kicks retain the output coupling tail. Master Volume ramps for 2 ms when changed during playback.
-Live master filter switches crossfade for 2 ms, then retire the previous filter history. Delay advances both channels when changing modes. Reverb fades
+Changes to the master filter crossfade for 2 ms. Multiple writes at one sample use the last setting.
+Reversing the fade reuses both filter histories. A third setting waits for the current fade to finish.
+The first 1% of voice and master Drive now approaches dry audio smoothly. Higher settings keep their
+original curve. A more accurate oscillator radius prevents some high-pitched kicks and rims from
+growing louder during long releases at high sample rates.
+
+Delay advances both channels when changing modes. Reverb fades
 internally with its return turned down. The master clipper still permits intersample peaks over 0 dBTP. Allow
 headroom when mixing or converting the output.
 
-The 22 checks in `tests/audio_checks.h` run through the CLAP entry on every target. They include short releases,
-muted effects, tom retriggers with different block sizes, a dense roll, note IDs, panic, reset and a transport jump.
+The 32 checks in `tests/audio_checks.h` run through the CLAP entry on every target. They include short releases,
+muted effects, tom retriggers with different block sizes, a dense roll, note IDs, panic, reset and a transport jump. They also exercise filter reversals, Drive near
+zero and decays at 192 and 768 kHz.
 The stand-alone command is `fingerprint PLUGIN.clap --audio`. Use `audio_test` for the desktop builds.
 
 Of the 94 reference renders on each ARM target, 69 retain their earlier hashes, including all 48 voice/model cases.
@@ -418,6 +425,10 @@ The 25 intentional changes in 0.7.1 are as follows.
 - `preset-bent-808`, `chain-0` through `chain-3` and `random-0` through `random-15` include the newly audible processing tails.
 - `lfos` also exercises Bend crossing zero, which now clears its held value and DC state.
 - `effects-0` through `effects-2` reach the new sample-accurate effect sleep boundary.
+
+The subsequent Drive correction changes two of those same renders again. In `lfos`, modulation crosses
+the first 1% of Drive. In `random-13`, a voice starts inside that range. All nine factory preset renders
+and all 48 individual voice/model renders keep their previous hashes in this pass.
 
 ## Cost on MPC Sample
 

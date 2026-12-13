@@ -49,6 +49,77 @@ int audioChecks()
                off ? "filter bypass during a hit" : "filter engagement during a hit");
         s.block = 64;
     }
+    // HP to bypass to LP inside one 88-sample fade. A third path waits
+    // for the first fade, unless its predecessor was never heard.
+    for (unsigned gap : { 0u, 1u, 32u, 64u })
+    {
+        s = base;
+        s.values = { { "Analog Filter", .8 }, { "Analog Reso", .8 } };
+        s.events = { note (0, 36), val (768, "Analog Filter", 0), val (768 + gap, "Analog Filter", -.8) };
+        a = run (s);
+        s.block = 37;
+        const bool same = a == run (s);
+        if (gap)
+            s.events.back().frame = 856;
+        else
+            s.events.erase (s.events.begin() + 1);
+        float jump = 0;
+        for (size_t i = 768 * 2; i < 960 * 2; ++i)
+            jump = std::max (jump, std::fabs (a[i] - a[i - 2]));
+        check (same && jump < .03 && peak (a, 960) > .1 && a == run (s), "three filter paths during one fade");
+    }
+    s = base;
+    s.values = { { "Analog Filter", -1 }, { "Analog Reso", .93 } };
+    s.events = { note (0, 36), val (768, "Analog Filter", 0) };
+    a = run (s);
+    s.events.insert (s.events.begin() + 1, val (768, "Analog Filter", -.015));
+    check (a == run (s), "same-frame cutoff must not retune the outgoing path");
+
+    s.events = { note (0, 36), val (768, "Analog Filter", 0), val (769, "Analog Filter", -.015) };
+    a = run (s);
+    s.events.back().frame = 856;
+    check (a == run (s), "a changed cutoff is not a reversal to the previous path");
+
+    s = base;
+    s.events = { note (0, 36) };
+    a = run (s);
+    for (const char* drive : { "Analog Drive", "BD Drive" })
+    {
+        s.events = { note (0, 36), val (640, drive, .00001), val (1088, drive, 0) };
+        const auto wet = run (s);
+        float delta = 0;
+        for (size_t i = 640 * 2; i < 1100 * 2; ++i)
+            delta = std::max (delta, std::fabs (wet[i] - a[i]));
+        s.events[1] = val (640, drive, .01);
+        const auto driven = run (s);
+        check (delta < .00001 && std::fabs (driven[1280] - a[1280]) > .03, drive);
+    }
+
+    // At long decay and high sample rates even a tiny excess in the
+    // rotation radius can turn a release into a rising tone.
+    for (bool rim : { false, true })
+    {
+        s = base;
+        s.rate = rim ? 768000 : 192000;
+        s.seconds = 1.5;
+        s.block = 512;
+        s.values = { { "Keys Voice", rim ? 2.0 : 1.0 }, { "Clip", 0 }, { "Kit Decay", 1 }, { "Kit Tune", rim ? 12.0 : 0.0 },
+                     { "BD Tune", 23 }, { "BD Decay", 1 }, { "BD Body Depth", 0 }, { "BD LFO Target", 2 },
+                     { "BD LFO Wave", 3 }, { "BD LFO Depth", 1 }, { "RS Model", 1 }, { "RS Tune", 24 },
+                     { "RS Body", 1 }, { "RS Decay", 1 }, { "RS O1 Tune", .915 }, { "RS O1 Decay", 1 },
+                     { "RS LFO Target", 2 }, { "RS LFO Wave", 3 }, { "RS LFO Depth", 1 } };
+        s.events = { note (0, rim ? 120 : 127, .8) };
+        a = run (s);
+        auto energy = [&] (size_t start) {
+            double sum = 0;
+            for (size_t i = start * 2; i < (start + (size_t) s.rate / 4) * 2; ++i)
+                sum += a[i] * a[i];
+            return sum;
+        };
+        const double early = energy ((size_t) s.rate / 4);
+        check (early > 1 && energy (5 * (size_t) s.rate / 4) < .95 * early, rim ? "high rim decay" : "high kick decay");
+    }
+
     s = base;
     s.events = { note (0, 36), val (512, "Volume", -60) };
     a = run (s);

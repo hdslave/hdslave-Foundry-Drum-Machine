@@ -80,6 +80,15 @@ inline float log2Fast (float x)
     return e + m * (1.3465f - 0.3465f * m);
 }
 
+// Normalising tanh(g*x) by tanh(g) approaches dry audio as g tends
+// to zero. Join that limit to the original curve at 1% travel.
+inline float driveScale (float amount, float range)
+{
+    if (amount <= 1e-6f)
+        return 0.0f;
+    return amount < 0.01f ? (100.0f + range) * amount : 1.0f + range * amount;
+}
+
 // tanh, rational, exact at 0 and +-3 where it reaches +-1 and holds: bounded, smooth, cheap.
 [[gnu::always_inline]] inline float tanhFast (float x)
 {
@@ -219,8 +228,22 @@ struct Resonator
 {
     float re = 0.0f, im = 0.0f, c = 1.0f, s = 0.0f, r = 0.0f;
 
-    void tune (float cycles, float r_) { r = r_, c = r * cos2pi (cycles), s = r * sin2pi (cycles); }
-    void tune (float cycles) { c = r * cos2pi (cycles), s = r * sin2pi (cycles); }
+    void tune (float cycles, float r_) { r = r_; tune (cycles); }
+    [[gnu::noinline]] void tune (float cycles)
+    {
+        const float u = cos2pi (cycles), v = sin2pi (cycles);
+        if (r > 0.999998f)
+        {
+            // A very long ring can decay more slowly than the error of the
+            // sine approximation. One inverse-square-root step near unity
+            // restores the radius without altering the oscillator's angle.
+            const double scale = r * (1.5 - 0.5 * ((double) u * u + (double) v * v));
+            c = (float) (scale * u);
+            s = (float) (scale * v);
+        }
+        else
+            c = r * u, s = r * v;
+    }
     // The same for a low pitch (under about 1 kHz at 48 kHz: an angle under 0.13 a sample), by Taylor series to 1e-8:
     // a third of tune's cost, for the voices retuned every sample (the kick's glide and sigh, the toms' diodes).
 #ifdef FOUNDRY_NEON
@@ -228,13 +251,15 @@ struct Resonator
 #endif
     void tuneLow (float cycles)
     {
-        if (cycles > 0.05f) // past about 2.4 kHz at 48 kHz the series' gain errs above 1: the full sine and cosine
+        if (cycles > 0.05f)
         {
             tune (cycles);
             return;
         }
         const float w = 2.0f * pi * cycles, w2 = w * w;
-        c = r * (1.0f - w2 * (0.5f - w2 * (1.0f / 24.0f)));
+        // A fourth-order cosine can overpower a slow decay at high pitch.
+        const float c4 = cycles > 0.03f ? 1.0f / 24.0f - w2 * (1.0f / 720.0f) : 1.0f / 24.0f;
+        c = r * (1.0f - w2 * (0.5f - w2 * c4));
         s = r * w * (1.0f - w2 * (1.0f / 6.0f) * (1.0f - w2 * (1.0f / 20.0f)));
     }
     void strike (float x) { re += x; }

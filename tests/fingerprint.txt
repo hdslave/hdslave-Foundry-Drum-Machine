@@ -62,7 +62,7 @@ chain-3 e416ecf56a9da477
 performance cca44f2321a26c3d
 gm-map 5b0b520c56dac91b
 pad-banks c32c1052394a80c2
-lfos c14d56b4e9147973
+lfos 89ac0b23a6845750
 effects-0 9e5b08c0528cb0dd
 effects-1 e497341705e35fc7
 effects-2 a2a9d9dc9e9fe5c3
@@ -89,6 +89,6 @@ random-9 2bb45675a0936716
 random-10 39a1e933cda70565
 random-11 8357f83e80438a84
 random-12 404e5d6dcf4509d7
-random-13 caac1ea4c2a43d77
+random-13 d7c353882a5065d1
 random-14 4df2f405130c0203
 random-15 89c9762c3fdbb01f

@@ -126,6 +126,7 @@ struct Engine
     float duckEnv = 0.0f, duckTick = 0.9f;
     float compEnv = 0.0f, compAtk = 0.1f, compRel = 0.001f, compThr = 0.0f, compSlope = 0.0f, compMakeup = 0.0f, compMix = 1.0f;
     bool compOn = false, compKeyed = false;
+    bool pendingFilter = false;
     bool tickIdle = false; // nothing sounds this tick: decided at its start (a hit in it wakes it)
     int scVoice = -1; // the side-chain source, -1 none
     Svf afx[2];
@@ -133,7 +134,7 @@ struct Engine
     Svf previousFilter[2];
     int previousMode = 0, switchLeft = 0, switchLength = 1;
     float switchScale = 1.0f;
-    float afxDrive = 1.0f, afxNorm = 1.0f, volume = 1.0f;
+    float afxDrive = 0.0f, afxNorm = 1.0f, volume = 1.0f;
     float gain = 1.0f, gainStep = 0.0f;
     int gainFrames = 0;
     int clip = 1;
@@ -161,6 +162,7 @@ struct Engine
 
     void prepare (double sampleRate, uint32_t)
     {
+        switchLeft = 0;
         rate = sampleRate;
         switchLength = std::max (1, (int) (0.002 * rate));
         switchScale = 1.0f / (float) switchLength;
@@ -191,6 +193,8 @@ struct Engine
         sh.duck = 0.0f;
         gain = volume;
         gainFrames = switchLeft = 0;
+        if (pendingFilter)
+            changeFilter();
         for (int i = 0; i < voiceCount; ++i)
         {
             Voice fresh;
@@ -246,6 +250,57 @@ struct Engine
         }
     }
 
+    void changeFilter()
+    {
+        const float f = m[M::afxFilter];
+        const int mode = std::fabs (f) < 0.01f ? 0 : (f < 0.0f ? 1 : 2);
+        Svf next;
+        if (mode)
+        {
+            const float hz = f < 0.0f ? afxLowPassHz (f) : afxHighPassHz (f);
+            next.setHz (hz, 2.0f - 1.9f * m[M::afxReso], (float) rate);
+        }
+        auto matches = [&] (int path, const Svf& state) {
+            return mode == path && (!mode || (state.a1 == next.a1 && state.a2 == next.a2
+                                               && state.a3 == next.a3 && state.k == next.k));
+        };
+        pendingFilter = false;
+        if (matches (afxMode, afx[0]))
+            return;
+        if (switchLeft && matches (previousMode, previousFilter[0]))
+        {
+            std::swap (previousMode, afxMode);
+            for (int ch = 0; ch < 2; ++ch)
+                std::swap (afx[ch], previousFilter[ch]);
+            switchLeft = switchLength - switchLeft;
+            return;
+        }
+        if (switchLeft && switchLeft < switchLength)
+        {
+            // Both paths are audible. Keep their histories intact until
+            // the fade finishes, then take the latest knob position.
+            pendingFilter = true;
+            return;
+        }
+        if (!switchLeft)
+        {
+            switchLeft = (now && !tickIdle) ? switchLength : 0;
+            previousMode = afxMode;
+            std::copy_n (afx, 2, previousFilter);
+        }
+        afxMode = mode;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            afx[ch] = next;
+            // Retuning the same path keeps the resonance already ringing.
+            if (mode == previousMode)
+            {
+                afx[ch].ic1 = previousFilter[ch].ic1;
+                afx[ch].ic2 = previousFilter[ch].ic2;
+            }
+        }
+    }
+
     // The kit's controls into the effects and what the voices share. Each subgroup is worked out only when one of
     // its own inputs (or the rate) actually changed, to the float: the coefficients are pure functions of them.
     void applyMaster()
@@ -279,35 +334,14 @@ struct Engine
             compRel = 1.0f - std::exp (-1.0f / (releaseMs (m[M::compRelease]) * 0.001f * r));
             compMix = m[M::compMix];
         }
-        if (moved (M::afxFilter) || moved (M::afxReso) || moved (M::afxDrive))
+        // Apply only the final cutoff and resonance at a sample boundary.
+        // Intermediate writes must not retune the outgoing filter.
+        if (moved (M::afxFilter) || moved (M::afxReso))
+            pendingFilter = true;
+        if (moved (M::afxDrive))
         {
-            const float f = m[M::afxFilter];
-            const int mode = std::fabs (f) < 0.01f ? 0 : (f < 0.0f ? 1 : 2);
-            if (mode != afxMode)
-            {
-                // Crossfade only a live change of path. Both sides keep running
-                // during the fade. Reverse it if the control bounces back.
-                const bool reverse = switchLeft && mode == previousMode;
-                if (reverse)
-                    switchLeft = switchLength - switchLeft;
-                else
-                    switchLeft = (now && !tickIdle) ? switchLength : 0;
-                previousMode = afxMode;
-                afxMode = mode;
-                for (int ch = 0; ch < 2; ++ch)
-                {
-                    std::swap (afx[ch], previousFilter[ch]);
-                    if (!reverse) afx[ch].clear();
-                }
-            }
-            if (afxMode != 0)
-            {
-                const float hz = f < 0.0f ? afxLowPassHz (f) : afxHighPassHz (f);
-                for (auto& s : afx)
-                    s.setHz (hz, 2.0f - 1.9f * m[M::afxReso], r);
-            }
-            afxDrive = 1.0f + 4.0f * m[M::afxDrive];
-            afxNorm = m[M::afxDrive] > 0.0f ? 1.0f / tanhFast (afxDrive) : 1.0f;
+            afxDrive = driveScale (m[M::afxDrive], 4.0f);
+            afxNorm = afxDrive > 0.0f ? 1.0f / tanhFast (afxDrive) : 1.0f;
         }
         if (moved (M::volume))
         {
@@ -649,6 +683,8 @@ struct Engine
     // The mix into left / right; the side-chain source voice alone into keyL / keyR (either may be null).
     void render (float* left, float* right, uint32_t frames, float* keyL = nullptr, float* keyR = nullptr)
     {
+        if (pendingFilter)
+            changeFilter();
         uint32_t done = 0;
         while (done < frames)
         {
@@ -831,13 +867,15 @@ struct Engine
                 r = filter (afx[1], afxMode, r);
                 l += blend * (oldL - l);
                 r += blend * (oldR - r);
+                if (!switchLeft && pendingFilter)
+                    changeFilter();
             }
             else if (afxMode)
             {
                 l = filter (afx[0], afxMode, l);
                 r = filter (afx[1], afxMode, r);
             }
-            if (afxDrive > 1.0f)
+            if (afxDrive > 0.0f)
                 l = tanhFast (l * afxDrive) * afxNorm, r = tanhFast (r * afxDrive) * afxNorm;
             if (gainFrames > 0)
                 gain = --gainFrames ? gain + gainStep : volume;

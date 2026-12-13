@@ -138,7 +138,7 @@ struct Voice
     bool bendOn = false;
 #endif
     DcBlock dc;
-    float driveGain = 1.0f, driveNorm = 1.0f;
+    float driveGain = 0.0f, driveNorm = 1.0f;
     uint8_t filterMode = 0;
 #ifdef FOUNDRY_NEON
     // Pack these flags beside the filter mode only on ARMv7. Keeping
@@ -277,8 +277,8 @@ struct Voice
             bendHold = 1.0f + 31.0f * bendDepth;
         }
         const float drive = clampf (p[V::drive] + (target == lfoDrive ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
-        driveGain = 1.0f + 7.0f * drive;
-        driveNorm = drive > 0.0f ? 1.0f / tanhFast (driveGain) : 1.0f;
+        driveGain = driveScale (drive, 7.0f);
+        driveNorm = driveGain > 0.0f ? 1.0f / tanhFast (driveGain) : 1.0f;
         if (filterMode && p[V::filter] == 0.0f)
             flt.clear();
         filterMode = (uint8_t) p[V::filter];
@@ -1616,7 +1616,7 @@ struct Voice
     {
         if (bendOn && bendMix < 1.0f)
             shape<true> (out, n, sh);
-        else if (bendOn || driveGain > 1.0f || filterMode != 0 || attackInc > 0.0f || gateLeft >= 0 || fading)
+        else if (bendOn || driveGain > 0.0f || filterMode != 0 || attackInc > 0.0f || gateLeft >= 0 || fading)
             shape<false> (out, n, sh); // otherwise nothing in it: the voice as it is
         if (inverse) // Phase: Inverse
             for (int i = 0; i < n; ++i)
@@ -1648,7 +1648,7 @@ struct Voice
                 else
                     v = dc.run (a + (b - a) * frac);
             }
-            if (driveGain > 1.0f)
+            if (driveGain > 0.0f)
                 v = tanhFast (v * driveGain) * driveNorm;
             if (filterMode != 0)
             {
