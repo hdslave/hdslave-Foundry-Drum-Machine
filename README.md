@@ -437,9 +437,9 @@ beat's per-block average depends on the run's length, so the duration is part of
 
 | Case | Instructions | Share of one A55 core at 1 instruction a cycle |
 |---|---|---|
-| All sixteen voices on every 1/16 with long decays, every effect, the compressor, analog filter and drive | about 592,400 | 12.3 % |
-| A beat (kick, snare, hats, clap) with reverb, delay and the compressor | about 130,900 | 2.7 % |
-| Stopped | about 3,100 | 0.06 % |
+| All sixteen voices on every 1/16 with long decays, every effect, the compressor, analog filter and drive | about 582,000 | 12.1 % |
+| A beat (kick, snare, hats, clap) with reverb, delay and the compressor | about 130,700 | 2.7 % |
+| Stopped | about 1,600 | 0.03 % |
 
 A voice costs nothing once it has died away, and the reverb and delay sleep while they have nothing to play. The
 hats' six oscillators are worked out four at a time on the NEON unit while XMod is at 0 (their default). A
@@ -450,7 +450,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Version `0.7.1-sp16.5` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Version `0.7.1-sp16.6` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -460,7 +460,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.5.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.6.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
@@ -488,31 +488,36 @@ reuse the last pitch and settled mix controls. Hats and cymbals share one render
 50% duty waves, a folded phase test locates the flat parts of the wave. Both edges still use the
 full band-limiting calculation. The 808 model retains its 47.98% duty cycle.
 
+Version `0.7.1-sp16.6` caches choke groups and checks whether a hit needs the full scheduling
+path. Ordinary notes still enter the same queue. A ducked voice with otherwise fixed controls
+can update just the mix. For a settled stereo pair, four-sample NEON operations share one source
+load between channels. All editions now track active voices in voice order and keep updating
+moving filter envelopes even when the rest of the controls are steady.
+
 With GCC 11, Cortex-A9 QEMU and 64-frame callbacks at 44.1 kHz, retriggering all 16 pads twice
-12 samples apart in Techno 909 peaked at **332,736 guest instructions**, down from 360,106 in
-`0.7.1-sp16.4`. On a longer passage with 64 double retriggers, the peak fell from 365,778 to
-338,529. All 3,374 measured callbacks used fewer instructions.
+12 samples apart in Techno 909 peaked at **325,365 guest instructions**, down from 332,736 in
+`0.7.1-sp16.5`. On a longer passage with 64 double retriggers the peak fell from 338,529 to
+331,762. All 3,374 measured callbacks used fewer instructions.
 
 The model uses separate warm 32 KiB four-way LRU caches with 32-byte lines. Each pair shows two
 guest stack layouts for block 128. The dense test hits all pads once on that block, after two prior
-strikes. Its peak over 145 measured callbacks fell from 333,887 to 313,064 guest instructions.
+strikes. Its peak over 145 measured callbacks fell from 313,064 to 307,110 guest instructions.
 
-| Block 128 | sp16.4 dense | sp16.5 dense | sp16.4 double | sp16.5 double |
+| Block 128 | sp16.5 dense | sp16.6 dense | sp16.5 double | sp16.6 double |
 | --- | ---: | ---: | ---: | ---: |
-| Guest instructions | 333,765 | 313,039 | 360,106 | 332,736 |
-| Distinct data lines | 806 / 804 | 779 / 778 | 827 / 825 | 800 / 799 |
-| L1 data misses | 423 / 423 | 381 / 382 | 438 / 437 | 393 / 396 |
-| L1 instruction misses | 342 / 342 | 257 / 257 | 614 / 614 | 494 / 494 |
+| Guest instructions | 313,039 | 307,110 | 332,736 | 325,365 |
+| Distinct data lines | 779 / 778 | 750 / 748 | 800 / 799 | 771 / 769 |
+| L1 data misses | 381 / 382 | 351 / 350 | 393 / 396 | 392 / 390 |
+| L1 instruction misses | 257 / 257 | 225 / 225 | 494 / 494 | 425 / 425 |
 
-Across one measured block from each of 28 workloads, total modeled L1 data misses fell by 6.86%
-and 6.34% in the two layouts. All measured blocks fit within 1,024 distinct data lines, giving
-a capacity lower bound of zero misses. The only data miss increase was a first full-kit strike
-in the second layout, from 862 to 863. The isolated 808 hat dropped from five to zero.
-Instruction misses fell 3.94% in total, with increases in ten workloads. Every workload used
-fewer guest instructions at both mean and peak. The first simultaneous 16-pad strike peaked
-at 640,745, down from 657,322. On six-second patterns for all nine factory kits, mean instructions
-fell by 3.58–8.24% and stereo audio matched byte for byte. Timing and listening on a physical
-SP-16 are pending.
+Across one measured block from each of 28 workloads, total modeled L1 data misses fell by 1.34%
+and 1.89% in the two layouts. Seven workloads had more data misses in at least one layout. The
+largest increases came from repeating Kit Tune every two samples (+48) and moving kick pan at
+the same interval (+42). Instruction misses fell 11.0% overall, with one increase of 10 for edits
+to all 16 decay times. All workloads used fewer guest instructions at both mean and peak.
+The first simultaneous 16-pad strike peaked at 636,873, down from 640,745. On six-second patterns
+for all nine factory kits, mean instructions fell by 0.68–2.87% and stereo audio matched byte for
+byte. Timing and listening on a physical SP-16 are pending.
 
 The ARMv7 binaries used for the comparison have these SHA-256 digests.
 
@@ -523,6 +528,7 @@ The ARMv7 binaries used for the comparison have these SHA-256 digests.
 | `0.7.1-sp16.3` | `27682c6d43a8da242f28ad23d95c755cf7263eaee8e590b8be86c18e5fa2d407` |
 | `0.7.1-sp16.4` | `93bd7551bcac8ca5e66240b58214869313769bde5cc08633b81a3b672abe3d07` |
 | `0.7.1-sp16.5` | `0bda75f8e5f906fa1782d2cfe27b4f56837692f6b6630b2d585b27a3fdac5090` |
+| `0.7.1-sp16.6` | `02e938855002eefd34e521bcfe2a1cb5c1a3196564e1754e849a2d8cd8becde0` |
 
 `make sp16-test` includes the normal ARM fingerprints and four checks with DriftOS's rounding
 and flush settings. The first covers nine block lengths with repeated strikes, model changes,
@@ -553,7 +559,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.5.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.6.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.

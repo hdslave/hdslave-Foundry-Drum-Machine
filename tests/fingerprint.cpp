@@ -405,6 +405,46 @@ int sp16NeonChecks()
         }
     }
     std::printf ("SP-16 layers: 6 block sizes, %d changed\n", failures - beforeLayers);
+
+    // Reference from 0.7.1-sp16.5. Leave and re-enter the plain hit path,
+    // including a stopped probability draw, live choke edits and duck ramps.
+    Scenario hits {};
+    hits.rate = 44100;
+    hits.seconds = .35;
+    hits.preset = "techno-909";
+    hits.transport = [] (uint64_t, double, double) { return std::make_pair (false, 0.0); };
+    auto strike = [&] (unsigned t, int v) {
+        hits.events.push_back ({ t, Event::noteOn, "", (double) padKey (v), .84 });
+    };
+    auto hitEdit = [&] (unsigned t, const char* name, double x) {
+        hits.events.push_back ({ t, Event::param, name, x });
+    };
+    strike (0, 0); strike (0, 8);
+    hitEdit (110, "CH Choke", 0); strike (111, 7);
+    hitEdit (192, "CH Choke", 1); strike (193, 7);
+    hitEdit (240, "BD Prob", 0); strike (241, 0);
+    hitEdit (300, "BD Prob", 1); hitEdit (301, "BD Nudge", 1.5); strike (302, 0);
+    hitEdit (345, "BD Nudge", 0); strike (346, 0);
+    hitEdit (400, "BD Flam", 3); strike (401, 0);
+    hitEdit (420, "BD Flam", 0); hitEdit (421, "CH Pan", .67); strike (422, 7);
+    hitEdit (640, "CH Duck", 0); strike (656, 7);
+    hitEdit (704, "CH LFO Target", 3); hitEdit (705, "CH LFO Depth", .7);
+    hitEdit (706, "CH Flt Type", 1); strike (707, 7);
+    hitEdit (805, "BD Prob", .53);
+    for (unsigned i = 0; i < 12; ++i)
+        strike (810 + 731 * i, 0);
+    const int beforeHits = failures;
+    for (unsigned block : { 1, 2, 7, 16, 37, 64, 128 })
+    {
+        hits.block = block;
+        const uint64_t hash = render (hits);
+        if (hash != 0x31c298ae1ebcefeaull)
+        {
+            std::fprintf (stderr, "SP-16 scheduling: block %u produced %016llx\n", block, (unsigned long long) hash);
+            ++failures;
+        }
+    }
+    std::printf ("SP-16 scheduling: 7 block sizes, %d changed\n", failures - beforeHits);
     return failures;
 }
 #endif

@@ -70,8 +70,12 @@ struct Engine
     // scanning the Link control of every voice on every note.
     static_assert (voiceCount <= 16);
     uint16_t layers[voiceCount] {};
-    unsigned activeMask = 0; // includes choked voices until render finishes draining them
+    // Parameters used on every strike stay together. Plain hits still
+    // enter the queue for same-sample selection, layering and choking.
+    unsigned plainHits = 0;
+    uint8_t chokeGroup[voiceCount] {};
 #endif
+    unsigned activeMask = 0; // includes choked voices until render finishes draining them
     int queued[voiceCount] {};
     int64_t nextDue = INT64_MAX;
     uint32_t stoppedHits[voiceCount] {};
@@ -126,7 +130,7 @@ struct Engine
     float duckEnv = 0.0f, duckTick = 0.9f;
     float compEnv = 0.0f, compAtk = 0.1f, compRel = 0.001f, compThr = 0.0f, compSlope = 0.0f, compMakeup = 0.0f, compMix = 1.0f;
     bool compOn = false, compKeyed = false;
-    bool pendingFilter = false;
+    bool filterDirty = false, pendingFilter = false;
     bool tickIdle = false; // nothing sounds this tick: decided at its start (a hit in it wakes it)
     int scVoice = -1; // the side-chain source, -1 none
     Svf afx[2];
@@ -186,14 +190,12 @@ struct Engine
         anchorBeats = playBar = 0.0;
         playing = tickIdle = false;
         notes = 0;
-#ifdef FOUNDRY_NEON
         activeMask = 0; // Link settings survive reset with the other parameters.
-#endif
         origin = {};
         sh.duck = 0.0f;
         gain = volume;
         gainFrames = switchLeft = 0;
-        if (pendingFilter)
+        if (pendingFilter || filterDirty)
             changeFilter();
         for (int i = 0; i < voiceCount; ++i)
         {
@@ -236,6 +238,8 @@ struct Engine
             if (((off >= V::slot0 && off < V::bendType) || off >= V::slot8)
                 && std::memcmp (&voices[v].p[off], &value, sizeof value))
                 voices[v].cachedModel = -1;
+            if (off == V::choke)
+                chokeGroup[v] = (uint8_t) value;
             if (off == V::link)
             {
                 const int old = (int) voices[v].p[off] - 1, target = (int) value - 1;
@@ -244,9 +248,21 @@ struct Engine
                 if ((unsigned) target < voiceCount && (unsigned) target != v)
                     layers[target] |= 1u << v;
             }
-            voices[v].steadyControl = false;
+            voices[v].mixOnly = false;
 #endif
+            voices[v].steadyControl = false;
             voices[v].p[off] = value;
+#ifdef FOUNDRY_NEON
+            if (off >= V::prob && off <= V::nudge)
+            {
+                const float* p = voices[v].p;
+                if (p[V::prob] == 1.0f && p[V::cycle] == 0.0f && p[V::nudge] == 0.0f
+                    && p[V::flam] == 0.0f && p[V::subStep] == 0.0f)
+                    plainHits |= 1u << v;
+                else
+                    plainHits &= ~(1u << v);
+            }
+#endif
         }
     }
 
@@ -264,7 +280,7 @@ struct Engine
             return mode == path && (!mode || (state.a1 == next.a1 && state.a2 == next.a2
                                                && state.a3 == next.a3 && state.k == next.k));
         };
-        pendingFilter = false;
+        filterDirty = pendingFilter = false;
         if (matches (afxMode, afx[0]))
             return;
         if (switchLeft && matches (previousMode, previousFilter[0]))
@@ -337,7 +353,7 @@ struct Engine
         // Apply only the final cutoff and resonance at a sample boundary.
         // Intermediate writes must not retune the outgoing filter.
         if (moved (M::afxFilter) || moved (M::afxReso))
-            pendingFilter = true;
+            filterDirty = true;
         if (moved (M::afxDrive))
         {
             afxDrive = driveScale (m[M::afxDrive], 4.0f);
@@ -483,6 +499,23 @@ struct Engine
 
     void hitVoice (int v, float velocity, float transpose, uint32_t note, float late, float softer, bool audition = false)
     {
+#ifdef FOUNDRY_NEON
+        // The linear, unhumanized path still counts stopped notes so
+        // later probability and timing draws keep the same sequence.
+        if ((plainHits & (1u << v)) && m[M::humanize] == 0.0f && m[M::velCurve] == 1.0f)
+        {
+            if (!playing)
+                ++stoppedHits[v];
+            const float accent = velocity * 127.0f >= m[M::accentVel] - 0.5f ? m[M::accent] : 0.0f;
+            push (v, { now, clampf (velocity, 0.0f, 1.0f), accent, transpose, note });
+            return;
+        }
+#endif
+        schedule (v, velocity, transpose, note, late, softer, audition);
+    }
+
+    [[gnu::noinline]] void schedule (int v, float velocity, float transpose, uint32_t note, float late, float softer, bool audition)
+    {
         const Voice& voice = voices[v];
         const bool probability = !audition && voice.p[V::prob] < 1.0f;
         const float r = probability ? chance (v, beatsAt (now), 0) : 0.0f;
@@ -541,6 +574,9 @@ struct Engine
         }
     }
 
+#ifdef FOUNDRY_NEON
+    [[gnu::noinline]]
+#endif
     void push (int v, const Hit& h)
     {
         int n = queued[v];
@@ -585,14 +621,23 @@ struct Engine
         return best;
     }
 
+    int groupOf (int v) const
+    {
+#ifdef FOUNDRY_NEON
+        return chokeGroup[v];
+#else
+        return (int) voices[v].p[V::choke];
+#endif
+    }
+
     // `firing`: the voices hit on this sample, which this hit does not choke.
     void fire (int v, const Hit& h, uint32_t firing)
     {
         Voice& voice = voices[v];
-        const int group = (int) voice.p[V::choke];
+        const int group = groupOf (v);
         if (group != 0)
             for (int u = 0; u < voiceCount; ++u)
-                if (u != v && ! ((firing >> u) & 1u) && (int) voices[u].p[V::choke] == group)
+                if (u != v && ! ((firing >> u) & 1u) && groupOf (u) == group)
                     voices[u].choke();
         sounding[v] = h.source;
         voice.trigger (h.velocity, h.accent, h.transpose, sh);
@@ -623,20 +668,18 @@ struct Engine
         {
             if (pick[v] < 0)
                 continue;
-            const int group = (int) voices[v].p[V::choke];
+            const int group = groupOf (v);
             int lowest = v;
             if (group != 0)
                 for (int u = 0; u < v && lowest == v; ++u)
-                    if (pick[u] >= 0 && (int) voices[u].p[V::choke] == group)
+                    if (pick[u] >= 0 && groupOf (u) == group)
                         lowest = u;
             if (lowest != v)
                 pick[v] = strongest (v, due[v], false, queue[lowest][pick[lowest]].note);
             if (pick[v] >= 0)
                 firing |= 1u << v;
         }
-#ifdef FOUNDRY_NEON
         activeMask |= firing;
-#endif
         for (int v = 0; v < voiceCount; ++v)
         {
             if (pick[v] >= 0)
@@ -654,36 +697,44 @@ struct Engine
 
     double lfoBeats() const { return playing ? beatsAt (now) : (double) now * beatsPerSample(); }
 
+    static int firstVoice (unsigned mask)
+    {
+#if defined(_MSC_VER) && !defined(__clang__)
+        int index = 0;
+        while (!(mask & 1u))
+            mask >>= 1, ++index;
+        return index;
+#else
+        return __builtin_ctz (mask);
+#endif
+    }
+
     void controlTick()
     {
         duckEnv *= duckTick;
         sh.duck = duckEnv;
-#ifdef FOUNDRY_NEON
         // A quiet tick has no active voices. fire() wakes it even
         // when a note lands partway through the tick.
         if (tickIdle)
             return;
-#endif
         sh.lfoBeats = lfoBeats();
-#ifdef FOUNDRY_NEON
         for (unsigned mask = activeMask; mask; mask &= mask - 1)
         {
-            Voice& v = voices[__builtin_ctz (mask)];
+            Voice& v = voices[firstVoice (mask)];
+#ifdef FOUNDRY_NEON
             if (!sh.neon || !v.steadyControl)
+#else
+            if (!v.steadyControl || v.filterMode)
+#endif
                 v.control (sh, false);
         }
-#else
-        for (auto& v : voices)
-            if (v.active)
-                v.control (sh, false);
-#endif
     }
 
     // --- Rendering ------------------------------------------------------------------------------------------------
     // The mix into left / right; the side-chain source voice alone into keyL / keyR (either may be null).
     void render (float* left, float* right, uint32_t frames, float* keyL = nullptr, float* keyR = nullptr)
     {
-        if (pendingFilter)
+        if (filterDirty)
             changeFilter();
         uint32_t done = 0;
         while (done < frames)
@@ -693,7 +744,7 @@ struct Engine
                 controlTick();
             if (nextDue <= now)
                 fireDue();
-            if (phase == 0)
+            if (phase == 0 && !tickIdle)
                 tickIdle = quietNow();
             int64_t n = std::min<int64_t> (frames - done, tick - phase);
             if (nextDue > now)
@@ -768,22 +819,13 @@ struct Engine
         auto frame = vdupq_n_f32 (0.0f);
 #endif
         const bool tickEnd = phase + n == tick;
-#ifdef FOUNDRY_NEON
         for (unsigned mask = activeMask; mask; mask &= mask - 1)
         {
-            const int index = __builtin_ctz (mask);
+            const int index = firstVoice (mask);
             Voice& v = voices[index];
-#else
-        for (auto& v : voices)
-        {
-            if (! v.active)
-                continue;
-#endif
             v.render (buf, n, sh, tickEnd);
-#ifdef FOUNDRY_NEON
             if (!v.active)
                 activeMask &= ~(1u << index);
-#endif
             // Each gain ramped across the tick, held, or nothing at all (most voices' sends): the same sums, the
             // work only where there is some.
             auto add = [&] (float* to, float a, float b) {
@@ -815,8 +857,24 @@ struct Engine
             else
 #endif
             {
-                add (mixL, v.g0[0], v.g1[0]);
-                add (mixR, v.g0[1], v.g1[1]);
+#ifdef FOUNDRY_NEON
+                // A settled stereo pair shares one source load. Ramps,
+                // hard pans and short spans keep the per-bus path.
+                if (n == tick && sh.neon && v.steadyControl && v.g1[0] != 0.0f && v.g1[1] != 0.0f)
+                {
+                    for (int i = 0; i < tick; i += 4)
+                    {
+                        const auto samples = vld1q_f32 (buf + i);
+                        vst1q_f32 (mixL + i, vmlaq_n_f32 (vld1q_f32 (mixL + i), samples, v.g1[0]));
+                        vst1q_f32 (mixR + i, vmlaq_n_f32 (vld1q_f32 (mixR + i), samples, v.g1[1]));
+                    }
+                }
+                else
+#endif
+                {
+                    add (mixL, v.g0[0], v.g1[0]);
+                    add (mixR, v.g0[1], v.g1[1]);
+                }
                 add (revIn, v.g0[2], v.g1[2]);
                 add (dlyIn, v.g0[3], v.g1[3]);
             }
@@ -836,6 +894,20 @@ struct Engine
 #endif
         delay.process (dlyIn, mixL, mixR, revIn, n);
         reverb.process (revIn, mixL, mixR, n);
+#ifdef FOUNDRY_NEON
+        // With only soft clipping left, test the chain once per span.
+        if (!compOn && !switchLeft && !afxMode && !afxDrive && !gainFrames && clip == 1)
+        {
+            compEnv = 0.0f;
+            for (int i = 0; i < n; ++i)
+            {
+                left[i] = softClip (mixL[i] * gain);
+                if (right)
+                    right[i] = softClip (mixR[i] * gain);
+            }
+            return;
+        }
+#endif
         auto filter = [] (Svf& svf, int mode, float x) {
             if (mode == 0) return x;
             float low, band;
@@ -903,14 +975,8 @@ struct Engine
     // cleared, so skipping the tick and rendering it would come out the same.
     bool quietNow()
     {
-#ifdef FOUNDRY_NEON
         if (activeMask)
             return false;
-#else
-        for (const auto& v : voices)
-            if (v.active)
-                return false;
-#endif
         if (switchLeft || !reverb.asleep || !delay.asleep || compEnv > 1e-9f)
             return false;
         for (const auto& f : afx)
@@ -923,14 +989,8 @@ struct Engine
 
     bool idle() const
     {
-#ifdef FOUNDRY_NEON
         if (activeMask)
             return false;
-#else
-        for (const auto& v : voices)
-            if (v.active)
-                return false;
-#endif
         return nextDue == INT64_MAX && reverb.asleep && delay.asleep;
     }
 };

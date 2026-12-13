@@ -91,10 +91,11 @@ struct Voice
     const VoiceSpec* spec = &voiceSpecs[0];
     Type type = Type::kick;
 #ifdef FOUNDRY_NEON
-    bool sameShape = false, sameCircuit = false, steadyControl = false;
+    bool sameShape = false, sameCircuit = false;
 #else
     static constexpr bool sameShape = false, sameCircuit = false;
 #endif
+    bool steadyControl = false;
     float p[V::count] {};
     bool active = false, draining = false;
 
@@ -143,7 +144,7 @@ struct Voice
 #ifdef FOUNDRY_NEON
     // Pack these flags beside the filter mode only on ARMv7. Keeping
     // the wider layout on AArch64 avoids extra work in the voice loop.
-    bool bendOn = false, fading = false;
+    bool bendOn = false, fading = false, mixOnly = false;
 #endif
     float attackPos = 1.0f, attackInc = 0.0f;
     int64_t gateLeft = -1;
@@ -251,11 +252,62 @@ struct Voice
     }
     int lfoTarget() const { return (int) p[V::lfoTarget]; }
 
+    void updateMix (const Shared& sh, bool fresh, int target)
+    {
+        // The mix.
+        if (p[V::level] != levelDb)
+            levelDb = p[V::level], levelGain = dbGain (levelDb);
+        float level = levelGain;
+        if (target == lfoLevel)
+            level *= higher (0.0f, 1.0f + 0.9f * lfo);
+        const float pan = clampf (p[V::pan] + (target == lfoPan ? lfo : 0.0f), -1.0f, 1.0f);
+        const float duck = 1.0f - p[V::duck] * sh.duck;
+        const float g[] = { level * std::min (1.0f, 1.0f - pan) * duck, level * std::min (1.0f, 1.0f + pan) * duck,
+                             level * duck * p[V::reverb], level * duck * p[V::delay], 1.0f };
+        for (int i = 0; i < mixGains; ++i)
+        {
+            g0[i] = fresh ? g[i] : g1[i];
+            g1[i] = g[i];
+        }
+    }
+
+    [[gnu::always_inline]] void updateFilter (const Shared& sh, int target)
+    {
+        const float octaves = 6.0f * p[V::fltEnv] * fenv + (target == lfoCutoff ? 3.0f * lfo : 0.0f);
+        const float k = 2.0f - 1.95f * p[V::reso];
+        if (p[V::cutoff] != cutoffKnob)
+            cutoffKnob = p[V::cutoff], cutoffBase = cutoffHz (cutoffKnob);
+        const float hz = cutoffBase * exp2Fast (clampf (octaves, -12.0f, 12.0f));
+        if (hz != fltHz || k != fltK || sh.rate != fltRate) // the same corner again needs no new coefficients
+            fltHz = hz, fltK = k, fltRate = sh.rate, flt.setHz (hz, k, sh.rate);
+        fenv *= fenvTick;
+    }
+
     // The tick: the LFO, the filter, the bend and drive amounts, the mix gains.
     void control (const Shared& sh, bool fresh)
     {
-        lfo = lfoValue (sh);
+#ifndef FOUNDRY_NEON
+        // A settled voice may still have a moving filter envelope or cutoff
+        // LFO. Keep those running even when the rest of the chain is fixed.
+        if (steadyControl)
+        {
+            if (filterMode)
+            {
+                lfo = lfoValue (sh);
+                updateFilter (sh, lfoTarget());
+            }
+            return;
+        }
+#endif
         const int target = lfoTarget();
+#ifdef FOUNDRY_NEON
+        if (sh.neon && mixOnly)
+        {
+            updateMix (sh, fresh, target);
+            return;
+        }
+#endif
+        lfo = lfoValue (sh);
         const float pitchMul = target == lfoTune ? exp2Fast (lfo) : 1.0f;
         if (pitchMul != lfoPitch)
         {
@@ -288,36 +340,18 @@ struct Voice
         if (ownMute && (p[V::muteDecay] != muteKnob || sh.rate != muteRate))
             muteKnob = p[V::muteDecay], muteRate = sh.rate, muteCoef = decayCoef (chokeMs (muteKnob) * 0.001f, sh.rate);
         if (filterMode != 0)
-        {
-            const float octaves = 6.0f * p[V::fltEnv] * fenv + (target == lfoCutoff ? 3.0f * lfo : 0.0f);
-            const float k = 2.0f - 1.95f * p[V::reso];
-            if (p[V::cutoff] != cutoffKnob)
-                cutoffKnob = p[V::cutoff], cutoffBase = cutoffHz (cutoffKnob);
-            const float hz = cutoffBase * exp2Fast (clampf (octaves, -12.0f, 12.0f));
-            if (hz != fltHz || k != fltK || sh.rate != fltRate) // the same corner again needs no new coefficients
-                fltHz = hz, fltK = k, fltRate = sh.rate, flt.setHz (hz, k, sh.rate);
-            fenv *= fenvTick;
-        }
-        // The mix.
-        if (p[V::level] != levelDb)
-            levelDb = p[V::level], levelGain = dbGain (levelDb);
-        float level = levelGain;
-        if (target == lfoLevel)
-            level *= higher (0.0f, 1.0f + 0.9f * lfo);
-        const float pan = clampf (p[V::pan] + (target == lfoPan ? lfo : 0.0f), -1.0f, 1.0f);
-        const float duck = 1.0f - p[V::duck] * sh.duck;
-        const float g[] = { level * std::min (1.0f, 1.0f - pan) * duck, level * std::min (1.0f, 1.0f + pan) * duck,
-                             level * duck * p[V::reverb], level * duck * p[V::delay], 1.0f };
-        for (int i = 0; i < mixGains; ++i)
-        {
-            g0[i] = fresh ? g[i] : g1[i];
-            g1[i] = g[i];
-        }
+            updateFilter (sh, target);
+        updateMix (sh, fresh, target);
 #ifdef FOUNDRY_NEON
         // A voice edit invalidates this. Until then, a settled gain
         // ramp with no modulation can also be reused on a retrigger.
-        steadyControl = sh.neon && !filterMode && p[V::duck] == 0.0f
-            && (target == lfoOff || p[V::lfoDepth] == 0.0f)
+        // Ducking changes only the four mix gains. A knob edit invalidates
+        // both flags even when its new value is zero.
+        const bool fixed = sh.neon && !filterMode && (target == lfoOff || p[V::lfoDepth] == 0.0f);
+        mixOnly = fixed && p[V::duck] != 0.0f;
+        steadyControl = fixed && p[V::duck] == 0.0f && (fresh || !std::memcmp (g0, g1, sizeof g0));
+#else
+        steadyControl = p[V::duck] == 0.0f && (target == lfoOff || target == lfoCutoff || p[V::lfoDepth] == 0.0f)
             && (fresh || !std::memcmp (g0, g1, sizeof g0));
 #endif
     }
@@ -359,9 +393,16 @@ struct Voice
         }
         const float vs = p[V::velSens];
         amp = (1.0f - vs + vs * velocity) * (1.0f + accent * p[V::accent]);
-        lfo = lfoValue (sh);
-        lfoPitch = lfoTarget() == lfoTune ? exp2Fast (lfo) : 1.0f;
-        const float decayMul = lfoTarget() == lfoDecay ? exp2Fast (1.5f * lfo) : 1.0f;
+        float decayMul = 1.0f;
+#ifdef FOUNDRY_NEON
+        if (!sh.neon || (!steadyControl && !mixOnly))
+#endif
+        {
+            lfo = lfoValue (sh);
+            lfoPitch = lfoTarget() == lfoTune ? exp2Fast (lfo) : 1.0f;
+            if (lfoTarget() == lfoDecay)
+                decayMul = exp2Fast (1.5f * lfo);
+        }
         const float semis = p[V::tune] + sh.kitTune + transpose;
 #ifdef FOUNDRY_NEON
         // hz excludes the LFO. The model and the combined pitch below
