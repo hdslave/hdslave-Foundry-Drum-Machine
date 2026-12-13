@@ -2,6 +2,8 @@
 
 **hdslave Foundry** is a 16-voice drum machine with 808, 909 and 606 models for each voice: a CLAP plug-in for the Akai MPC Sample. It is made to run in hdslaveOS, the hdslave fork of Kerem Kiliç's Melodee. Its CLAP id is `com.hdslave.foundry`, and it builds to `build/Foundry.clap`.
 
+The SP-16 target shares the CLAP ID, state, presets and sound. Its screen uses sp16plugins. See [Build for SP-16](README.md#build-for-sp-16) and the [touch guide](docs/control-guides/sp16/README.md).
+
 ## Read the workspace guide first
 
 On the author's machine, this repository sits in one folder beside the other hdslave projects. That folder's `../AGENTS.md` and `../Workflow/` hold the shared workflow:
@@ -18,6 +20,8 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 - `./build.sh` builds the plug-in in a Linux arm64 container (image `melodee-builder`, Colima VM `melodee`). It runs `make all test`: the host tests in `tests/host.cpp` and the sound's fingerprint. Pass make targets to run others, for example `./build.sh sanitize` (ASan and UBSan over the host tests and fingerprint scenarios).
 - `tools/bench.sh` counts the instructions of a 128-frame block with callgrind. A block is about 4.8 M cycles on one of the MPC's Cortex-A55 cores.
 - Check the build's own exit code: `./build.sh | grep …` hides a failure.
+
+- For SP-16 work, use `make sp16-test` in the SP-16 toolchain and check the unit binary and ZIP with sp16plugins. Keep `tests/fingerprint-sp16.txt` separate from the MPC hashes. Package only the ARMv7 binary with `tools/package-sp16.sh`. The preview uses ARM64.
 
 ## Rules
 

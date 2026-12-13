@@ -18,11 +18,29 @@
 
 namespace foundry
 {
+#ifdef FOUNDRY_SP16
+// Keep the originating note with each strike, including delayed and linked layers.
+// A choke for an old note must not cut the same drum's newer strike.
+struct NoteAddress
+{
+    int32_t id = -1;
+    int16_t channel = -1, key = -1;
+    bool matches (NoteAddress target) const
+    {
+        return (target.id < 0 || id == target.id) && (target.channel < 0 || channel == target.channel)
+            && (target.key < 0 || key == target.key);
+    }
+};
+#endif
+
 struct Hit
 {
     int64_t due;
     float velocity, accent, transpose;
     uint32_t note; // the note it came from (its linked layers' hits share it)
+#ifdef FOUNDRY_SP16
+    NoteAddress source {};
+#endif
 };
 
 struct Engine
@@ -46,6 +64,32 @@ struct Engine
     int queued[voiceCount] {};
     int64_t nextDue = INT64_MAX;
     uint32_t stoppedHits[voiceCount] {};
+#ifdef FOUNDRY_SP16
+    NoteAddress origin, sounding[voiceCount];
+    void hostNote (NoteAddress address, float velocity)
+    {
+        origin = address;
+        note (address.key, velocity);
+        origin = {};
+    }
+    void hostChoke (NoteAddress target)
+    {
+        const float limit = decayCoef (0.013f, (float) rate);
+        for (int v = 0; v < voiceCount; ++v)
+        {
+            if (sounding[v].matches (target))
+            {
+                voices[v].choke();
+                voices[v].hostFadeLimit = limit;
+            }
+            int keep = 0;
+            for (int j = 0; j < queued[v]; ++j)
+                if (!queue[v][j].source.matches (target)) queue[v][keep++] = queue[v][j];
+            queued[v] = keep;
+        }
+        findNextDue();
+    }
+#endif
     uint32_t notes = 0; // notes played, numbering their hits
 
     // The host's transport: the song's place is anchored to a sample and counted on from it, so it does not wobble
@@ -361,6 +405,9 @@ struct Engine
         while (at > 0 && queue[v][at - 1].due > h.due)
             queue[v][at] = queue[v][at - 1], --at;
         queue[v][at] = h;
+#ifdef FOUNDRY_SP16
+        queue[v][at].source = origin;
+#endif
         queued[v] = n + 1;
         nextDue = std::min (nextDue, h.due);
     }
@@ -405,6 +452,9 @@ struct Engine
                 if (u != v && ! ((firing >> u) & 1u) && (int) voices[u].p[V::choke] == group)
                     voices[u].choke();
         sh.lfoBeats = lfoBeats();
+#ifdef FOUNDRY_SP16
+        sounding[v] = h.source;
+#endif
         voice.trigger (h.velocity, h.accent, h.transpose, sh);
         if (meterStrike) meterStrike (meterContext, v, h.velocity, (uint64_t) now);
         tickIdle = false;

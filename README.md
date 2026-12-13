@@ -2,7 +2,7 @@
 
 > **Work in progress.**
 
-**A 16-voice 808 / 909 / 606 drum machine with TR-1000-style per-voice shaping as a CLAP plug-in for the Akai MPC Sample.**
+**A 16-voice 808 / 909 / 606 drum machine with TR-1000-style per-voice shaping as a CLAP plug-in for the Akai MPC Sample and SP-16.**
 
 <table>
   <tr>
@@ -14,6 +14,20 @@
     <td align="center"><a href="mac-clap/assets/desktop-preview.webp"><img src="mac-clap/assets/desktop-loop.webp" alt="Foundry drum pads and voice controls during a drum pattern"></a></td>
   </tr>
 </table>
+
+## SP-16 touchscreen edition
+
+[![Foundry for the SP-16 with the kit beside six bass drum controls](docs/sp16-loop.webp)](docs/control-guides/sp16/README.md)
+
+The 780 × 285 editor keeps the sixteen pads in reach while you shape a drum, change its model or work on shared effects.
+The editor opens in **SELECT**. Tap a pad or mixer cell to select a drum silently. Press the selector to hear it, or tap **SELECT** to enable **PLAY** for pad auditions.
+The chrome face reacts to the drum and velocity of each strike. Every pad shows its model in the top right corner.
+Touch anywhere on a silver card and drag **up or right** to increase the value, **down or left** to decrease it. The card stays selected until you lift your finger.
+The same gesture works on each **MIX** cell and either **LIVE** readout. Drag the XY pad below the readouts to adjust both controls together.
+For [live rolls](docs/control-guides/sp16/README.md#live-rolls-with-the-touchstrip), use **SCALE** and set the strip to **REPEAT**. DriftOS supplies the grid and rate changes. Independent rolls on multiple pads need a host with per-pad plug-in REPEAT support.
+The SP-16 build uses the original voice engine, nine kits, 703 parameter IDs and state format.
+
+[Install, pad mapping and controls](docs/control-guides/sp16/README.md) · [Build and verify the SP-16 ZIP](#build-for-sp-16)
 
 ## Annotated control guides
 
@@ -382,7 +396,7 @@ Still estimates:
 - the swing VCAs' drive and where their diodes let go (fitted to the decay points, not measured from the circuit);
 - the 606 style's mid tom and conga (the 606 has neither).
 
-## Cost
+## Cost on MPC Sample
 
 Instructions a 128-frame block takes, from `tools/bench.sh` (callgrind, its default 4-second runs; the
 beat's per-block average depends on the run's length, so the duration is part of the figure):
@@ -400,7 +414,50 @@ knobs that move between hits are worked out every 16 samples; the resonators tha
 glide and sigh, the toms' diodes) use a short Taylor series instead of full sines. The real share on the MPC depends on how many
 instructions the A55 retires a cycle on this code; Melodee's plug-in load figure shows it.
 
-## Build and test
+## Build for SP-16
+
+Version `0.7.0-sp16.6` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
+FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
+panel strips and dial samples in the binary. In an arm64 Linux container,
+`make -j2 sp16` builds the unit binary. The following commands also run the ARM tests, build the separate Linux ARM64 preview
+and package the unit binary with the guide and licences. Adjust the SDK checkout and Docker context for your machine.
+
+```sh
+sdk="$HOME/src/sp16plugins"
+DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-preview
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.0-sp16.6.zip
+```
+
+The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
+`build/preview/data/driftos/Plugins/Foundry.clap` in its own data directory. The MPC build stays at `build/Foundry.clap`.
+
+The [SP-16 wordmark](assets/sp16/foundry.svg) is drawn with paths. The build packs its [320 × 40 PNG](assets/sp16/foundry.png) into the plug-in. After editing the SVG, regenerate the PNG with Node and Sharp using the command below. Ordinary builds use the included PNG directly.
+
+```sh
+node -e "require('sharp')('assets/sp16/foundry.svg').flatten({background:'#0c1318'}).removeAlpha().resize(320,40).png().toFile('assets/sp16/foundry.png')"
+```
+
+The ARM tests check four-way drags across all 170 encoder pages, 96 mixer cells and eight LIVE readouts. They also exercise four XY pairs, interrupted gestures, preset changes and note choking.
+Rendering tests check panel margins, card colours and incremental redraws at the edges of the XY pad. They write panel captures
+and `Foundry-demo.wav` under `build/sp16/`. The 94 audio hashes in `tests/fingerprint-sp16.txt` come from the original
+0.7.0 engine at `1e3f949` built for ARMv7-A with the same GCC 11 floating-point options. The MPC has its own reference hashes.
+
+For the independent [conformance checker](https://github.com/hdslave/sp16plugins/tree/main/conformance), mount that SDK at
+`/sdk` and this repository at `/work` in the toolchain container. Run from `/work` after making the ZIP.
+
+```sh
+cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_TEMPLATE=OFF \
+  -DCMAKE_TOOLCHAIN_FILE=/sdk/template/cmake/sp16plugins-unit.cmake
+cmake --build build/check-arm --target sp16plugins-check -j2
+check=build/check-arm/conformance/sp16plugins-check
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.0-sp16.6.zip
+```
+
+Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.
+
+## Build and test on MPC Sample
 
 Needs Docker with a Linux arm64 context (Melodee's `colima-melodee` and its `melodee-builder` image by default).
 
@@ -448,7 +505,7 @@ meant to keep the sound, such as a speed-up, must leave every hash as it is. A c
 updates them with `make fingerprint-update` (inside the build image). The hashes hold for Melodee's build image and
 these compiler flags.
 
-## Install
+## Install on MPC Sample
 
 Copy `build/Foundry.clap` to `Melodee/Plugins/hdslave/hdslave Foundry.clap` on the card, then pick it on an
 empty track: Stage, Plugin, hdslave, hdslave Foundry. Its pads become the kit. It needs only libc and libm (glibc 2.35 or

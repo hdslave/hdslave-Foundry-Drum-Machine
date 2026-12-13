@@ -116,6 +116,19 @@ struct Voice
     int64_t gateLeft = -1;
     float fade = 1.0f;
     bool fading = false;
+#ifdef FOUNDRY_SP16
+    // External panic stops within 20 ms even with a long musical hat or gate fade.
+    float hostFadeLimit = 1.0f;
+#endif
+    float fadeRate (const Shared& sh) const
+    {
+        const float coef = ownMute ? muteCoef : sh.chokeCoef;
+#ifdef FOUNDRY_SP16
+        return std::min (coef, hostFadeLimit);
+#else
+        return coef;
+#endif
+    }
     // A hit inside the fade cut the tail: the tail's last output sample, easing out under the new hit (2 ms) instead
     // of stepping to nothing. lastOut is the voice's last output sample.
     float declick = 0.0f, declickCoef = 0.0f, lastOut = 0.0f;
@@ -260,6 +273,9 @@ struct Voice
         }
         fading = false;
         fade = 1.0f;
+#ifdef FOUNDRY_SP16
+        hostFadeLimit = 1.0f;
+#endif
         model = (uint8_t) p[V::model];
         invRate = sh.invRate, rate = sh.rate;
         if (rate != coefRate)
@@ -334,7 +350,7 @@ struct Voice
         {
             // It fades with the voice: a choke or the Gate after the hit takes it down sample for sample with the
             // hit (shape()'s fade, from the hit's 1), and the voice's end finds nothing of it left to cut.
-            const float fadeCoef = ownMute ? muteCoef : sh.chokeCoef;
+            const float fadeCoef = fadeRate (sh);
             const int from = wasFading ? 0 : gateAt >= 0 && gateAt < n ? (int) gateAt : n;
             float d = declick;
             for (int i = 0; i < n; ++i)
@@ -1263,7 +1279,7 @@ struct Voice
     template <bool mixing> void shape (float* out, int n, const Shared& sh)
     {
         // A choke's or the gate's fade: the voice's own Mute Decay (the TR-1000's MUTE DCY), or the kit's Choke Time.
-        const float fadeCoef = ownMute ? muteCoef : sh.chokeCoef;
+        const float fadeCoef = fadeRate (sh);
         const int seg = std::min (2, (int) bendPos);
         const float frac = bendPos - (float) seg;
         const bool decimating = bendOn && seg + 1 >= 3;

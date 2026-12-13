@@ -6,6 +6,9 @@
 #include "params.h"
 #include "presets.h"
 #include "screen.h"
+#ifdef FOUNDRY_SP16
+#include "ui/sp16_panel.h"
+#endif
 
 #include <clap/clap.h>
 
@@ -59,8 +62,19 @@ struct Plugin
     float applied[paramCount] {};
     Engine engine;
     bool active = false;
+#ifdef FOUNDRY_SP16
+    const sixteen_host_screen_t* display = nullptr;
+    const clap_host_remote_controls* remote = nullptr;
+    const clap_host_timer_support* timers = nullptr;
+    const clap_host_params* hostParams = nullptr;
+    const clap_host_state* hostState = nullptr;
+    sp16::Editor editor;
+    sp16::Edits edits;
+    std::atomic<bool> visible { false };
+#else
     const melodee_screen_host_t* hostScreen = nullptr;
     Screen screen;
+#endif
     HitMeter meter;
     Auditions auditions;
     bool blockChanged = false;
@@ -68,12 +82,23 @@ struct Plugin
 
     void askPaint (uint32_t flags = 0)
     {
+#ifdef FOUNDRY_SP16
+        (void) flags;
+        if (display && visible.load (std::memory_order_acquire)
+            && !paintPending.exchange (true, std::memory_order_acq_rel))
+            display->request_redraw (host);
+#else
         if (hostScreen && hostScreen->redraw && (!paintPending.exchange (true, std::memory_order_acq_rel) || flags))
             hostScreen->redraw (host, flags);
+#endif
     }
 };
 
 Plugin& of (const clap_plugin* p) { return *static_cast<Plugin*> (p->plugin_data); }
+
+#ifdef FOUNDRY_SP16
+#include "sp16_clap.h"
+#endif
 
 // Parameters --------------------------------------------------------------------------------------------------
 
@@ -150,35 +175,60 @@ void handle (Plugin& p, const clap_event_header* e)
         case CLAP_EVENT_NOTE_ON:
         {
             const auto* n = reinterpret_cast<const clap_event_note*> (e);
+#ifdef FOUNDRY_SP16
+            if (n->port_index != 0) break;
+#endif
             if (n->velocity > 0.0 && n->key >= 0 && n->key < 128)
+#ifdef FOUNDRY_SP16
+                p.engine.hostNote ({ n->note_id, n->channel, n->key }, (float) n->velocity);
+#else
                 p.engine.note (n->key, (float) n->velocity);
+#endif
             break;
         }
         case CLAP_EVENT_NOTE_CHOKE:
         {
             const auto* n = reinterpret_cast<const clap_event_note*> (e);
-            if (n->key >= -1 && n->key < 128) // -1: every key
-                p.engine.chokeKey (n->key);
+#ifdef FOUNDRY_SP16
+            if (n->port_index == -1 || n->port_index == 0)
+                p.engine.hostChoke ({ n->note_id, n->channel, n->key });
+#else
+            if (n->key >= -1 && n->key < 128) p.engine.chokeKey (n->key);
+#endif
             break;
         }
         case CLAP_EVENT_MIDI:
         {
             const auto* m = reinterpret_cast<const clap_event_midi*> (e);
+#ifdef FOUNDRY_SP16
+            const auto ch = int16_t (m->data[0] & 15);
+            if ((m->data[0] & 0xf0) == 0x90 && m->data[2] > 0)
+                p.engine.hostNote ({ -1, ch, int16_t (m->data[1] & 127) }, (m->data[2] & 127) / 127.0f);
+            else if ((m->data[0] & 0xf0) == 0xb0 && m->data[1] == 120 && m->data[2] == 0)
+                p.engine.hostChoke ({ -1, ch, -1 });
+            // CC 123 and NOTE_OFF release one-shots naturally.
+#else
             if ((m->data[0] & 0xf0) == 0x90 && m->data[2] > 0)
                 p.engine.note (m->data[1] & 0x7f, (float) (m->data[2] & 0x7f) / 127.0f);
             // A raw-MIDI host's panic (the CLAP host sends these as chokes too): every voice fades.
             else if ((m->data[0] & 0xf0) == 0xb0 && ((m->data[1] & 0x7f) == 120 || (m->data[1] & 0x7f) == 123))
                 p.engine.chokeKey (-1);
+#endif
             break;
         }
         default: break;
     }
 }
 
-void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const clap_output_events*)
+void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const clap_output_events* out)
 {
     auto& p = of (plugin);
-    const uint32_t count = in->size (in);
+#ifdef FOUNDRY_SP16
+    p.edits.send (p.host, out);
+#else
+    (void) out;
+#endif
+    const uint32_t count = in ? in->size (in) : 0;
     for (uint32_t i = 0; i < count; ++i)
     {
         const auto* e = in->get (in, i);
@@ -235,8 +285,15 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
 // Every value at once, from the main thread (a state or a preset loaded).
 void setAll (Plugin& p, const float* values)
 {
+#ifdef FOUNDRY_SP16
+    finishEdit (p, false);
+    p.edits.generation.fetch_add (1, std::memory_order_acq_rel);
+#endif
     for (uint32_t i = 0; i < paramCount; ++i)
         p.values[i].store (values[i], std::memory_order_relaxed);
+#ifdef FOUNDRY_SP16
+    p.edits.generation.fetch_add (1, std::memory_order_release);
+#endif
     p.mainChanged.store (true, std::memory_order_release);
     p.askPaint();
     if (! p.active) // not processing: the engine takes them now; otherwise at the next block
@@ -280,6 +337,9 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
             loaded[index] = clampParam (table().rows[index], pair.value);
     }
     setAll (p, loaded);
+#ifdef FOUNDRY_SP16
+    if (p.hostParams && p.hostParams->rescan) p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
+#endif
     return true;
 }
 
@@ -364,17 +424,26 @@ bool pluginInit (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
     (void) voicesJson();
+#ifdef FOUNDRY_SP16
+    initEditor (p);
+#else
     p.hostScreen = static_cast<const melodee_screen_host_t*> (p.host->get_extension (p.host, MELODEE_SCREEN_CLAP_HOST));
     if (p.hostScreen && p.hostScreen->redraw)
+#endif
     {
         p.engine.meterContext = &p;
         p.engine.meterStrike = [] (void* ctx, int voice, float strength, uint64_t sample) {
             auto& owner = *static_cast<Plugin*> (ctx);
+#ifdef FOUNDRY_SP16
+            if (!owner.visible.load (std::memory_order_acquire)) return;
+#endif
             owner.meter.strike (voice, strength, (uint64_t) ((double) sample * 1000.0 / owner.engine.rate));
             owner.blockChanged = true;
         };
     }
+#ifndef FOUNDRY_SP16
     else p.hostScreen = nullptr;
+#endif
     for (uint32_t i = 0; i < paramCount; ++i)
     {
         const auto& row = table().rows[i];
@@ -428,7 +497,7 @@ struct FlushDenormals
 clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process* process)
 {
     auto& p = of (plugin);
-    FlushDenormals flush;
+    [[maybe_unused]] FlushDenormals flush;
     const uint32_t frames = process->frames_count;
     if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1)
         return CLAP_PROCESS_ERROR;
@@ -441,6 +510,23 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         keyR = process->audio_outputs[1].channel_count > 1 ? process->audio_outputs[1].data32[1] : nullptr;
     }
 
+#ifdef FOUNDRY_SP16
+    p.edits.send (p.host, process->out_events);
+    if (p.mainChanged.exchange (false, std::memory_order_acquire))
+    {
+        // A concurrent preset must reach the engine in one piece. Never spin in audio.
+        const unsigned generation = p.edits.generation.load (std::memory_order_acquire);
+        float snapshot[paramCount];
+        for (uint32_t i = 0; i < paramCount; ++i) snapshot[i] = p.values[i].load (std::memory_order_relaxed);
+        std::atomic_thread_fence (std::memory_order_acquire);
+        if ((generation & 1) || generation != p.edits.generation.load (std::memory_order_relaxed))
+            p.mainChanged.store (true, std::memory_order_release);
+        else
+            for (uint32_t i = 0; i < paramCount; ++i)
+                if (snapshot[i] != p.applied[i])
+                    p.applied[i] = snapshot[i], p.engine.set (table().rows[i].id, snapshot[i]);
+    }
+#else
     // Values the main thread changed (a state loaded while playing): looked through only when it wrote some.
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
         for (uint32_t i = 0; i < paramCount; ++i)
@@ -449,6 +535,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
             if (v != p.applied[i])
                 p.applied[i] = v, p.engine.set (table().rows[i].id, v);
         }
+
+#endif
 
     // The host's transport first: notes at the block's first frame read the song's place (chance, cycles).
     if (const auto* t = process->transport)
@@ -466,7 +554,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     else
         p.engine.transport (false, __builtin_nan (""), 0.0, 4.0);
 
-    p.auditions.take ([&] (int v) { p.engine.playVoice (v, 104.0f / 127.0f, 0.0f, true); });
+    auto audition = [&] (int v) { p.engine.playVoice (v, 104.0f / 127.0f, 0.0f, true); };
+#ifndef FOUNDRY_SP16
+    p.auditions.take (audition);
+#endif
 
     const auto* in = process->in_events;
     const uint32_t count = in != nullptr ? in->size (in) : 0;
@@ -482,6 +573,9 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
             handle (p, e);
             ++next;
         }
+#ifdef FOUNDRY_SP16
+        if (!done) p.auditions.take (audition);
+#endif
         uint32_t until = frames;
         if (next < count)
             until = std::min<uint32_t> (frames, std::max<uint32_t> (in->get (in, next)->time, done + 1));
@@ -498,6 +592,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     return CLAP_PROCESS_CONTINUE;
 }
 
+#ifndef FOUNDRY_SP16
 bool screenDraw (const void* plugin, const melodee_screen_frame_t* c)
 {
     if (!plugin || !c || !c->pixels || c->area != MELODEE_SCREEN_PAGE || c->width != MELODEE_SCREEN_WIDTH
@@ -535,9 +630,19 @@ void screenControls (const void* plugin, uint32_t ids[3])
 }
 const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls };
 
+#endif
+
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
+#ifdef FOUNDRY_SP16
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &screen2;
+    if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &screen1;
+    if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
+        return &remoteControls;
+    if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerSupport;
+#else
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0) return &screenExtension;
+#endif
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
     if (std::strcmp (id, CLAP_EXT_AUDIO_PORTS) == 0) return &audioExtension;
@@ -547,7 +652,14 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     return nullptr;
 }
 
-void pluginMainThread (const clap_plugin*) {}
+void pluginMainThread (const clap_plugin* plugin)
+{
+#ifdef FOUNDRY_SP16
+    wakeEditor (of (plugin));
+#else
+    (void) plugin;
+#endif
+}
 
 // Factory -----------------------------------------------------------------------------------------------------
 
