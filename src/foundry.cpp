@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <limits>
 
 namespace foundry
 {
@@ -77,6 +78,17 @@ struct Plugin
 #endif
     HitMeter meter;
     Auditions auditions;
+#ifndef FOUNDRY_SP16
+    std::atomic<unsigned> loadGeneration { 0 };
+#endif
+    std::atomic<unsigned>& generation()
+    {
+#ifdef FOUNDRY_SP16
+        return edits.generation;
+#else
+        return loadGeneration;
+#endif
+    }
     bool blockChanged = false;
     std::atomic<bool> paintPending { false };
 
@@ -151,6 +163,24 @@ bool paramsFromText (const clap_plugin*, clap_id id, const char* text, double* v
     return true;
 }
 
+void updateTransport (Plugin& p, const clap_event_transport* t)
+{
+    if (t)
+    {
+        const bool playing = (t->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
+        const bool placed = (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) != 0;
+        const double bpm = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) && std::isfinite (t->tempo) && t->tempo > 0.0
+                               ? std::min (std::max (t->tempo, 1.0), 1000.0) : 120.0;
+        const double beats = placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : std::numeric_limits<double>::quiet_NaN();
+        double bar = 4.0;
+        if ((t->flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) && t->tsig_num > 0 && t->tsig_denom > 0)
+            bar = 4.0 * t->tsig_num / t->tsig_denom;
+        p.engine.transport (playing, beats, bpm, bar);
+    }
+    else
+        p.engine.transport (false, std::numeric_limits<double>::quiet_NaN(), 0.0, 4.0);
+}
+
 // One event: parameter values go to the engine at once; notes play (or choke) their voice.
 void handle (Plugin& p, const clap_event_header* e)
 {
@@ -160,6 +190,7 @@ void handle (Plugin& p, const clap_event_header* e)
     {
         case CLAP_EVENT_PARAM_VALUE:
         {
+            if (e->size < sizeof (clap_event_param_value)) break;
             const auto* v = reinterpret_cast<const clap_event_param_value*> (e);
             const int index = paramIndex (v->param_id);
             if (index < 0)
@@ -172,48 +203,53 @@ void handle (Plugin& p, const clap_event_header* e)
             p.engine.set (info.id, value);
             break;
         }
+        case CLAP_EVENT_TRANSPORT:
+            if (e->size >= sizeof (clap_event_transport))
+                updateTransport (p, reinterpret_cast<const clap_event_transport*> (e));
+            break;
         case CLAP_EVENT_NOTE_ON:
         {
+            if (e->size < sizeof (clap_event_note)) break;
             const auto* n = reinterpret_cast<const clap_event_note*> (e);
-#ifdef FOUNDRY_SP16
-            if (n->port_index != 0) break;
-#endif
-            if (n->velocity > 0.0 && n->key >= 0 && n->key < 128)
-#ifdef FOUNDRY_SP16
+            // A CLAP note with velocity zero is an attack. Raw MIDI uses it for note-off.
+            if (n->port_index == 0 && n->velocity >= 0.0 && n->velocity <= 1.0 && n->key >= 0 && n->key < 128)
                 p.engine.hostNote ({ n->note_id, n->channel, n->key }, (float) n->velocity);
-#else
-                p.engine.note (n->key, (float) n->velocity);
-#endif
             break;
         }
         case CLAP_EVENT_NOTE_CHOKE:
         {
+            if (e->size < sizeof (clap_event_note)) break;
             const auto* n = reinterpret_cast<const clap_event_note*> (e);
-#ifdef FOUNDRY_SP16
-            if (n->port_index == -1 || n->port_index == 0)
+            if ((n->port_index == -1 || n->port_index == 0) && n->key >= -1 && n->key < 128
+                && n->channel >= -1 && n->channel < 16 && n->note_id >= -1)
+            {
+                if (n->note_id == -1 && n->channel == -1 && n->key == -1) p.auditions.discard();
                 p.engine.hostChoke ({ n->note_id, n->channel, n->key });
-#else
-            if (n->key >= -1 && n->key < 128) p.engine.chokeKey (n->key);
-#endif
+            }
             break;
         }
         case CLAP_EVENT_MIDI:
         {
+            if (e->size < sizeof (clap_event_midi)) break;
             const auto* m = reinterpret_cast<const clap_event_midi*> (e);
-#ifdef FOUNDRY_SP16
+            if (m->port_index != 0 || (m->data[1] | m->data[2]) >= 128) break;
             const auto ch = int16_t (m->data[0] & 15);
             if ((m->data[0] & 0xf0) == 0x90 && m->data[2] > 0)
-                p.engine.hostNote ({ -1, ch, int16_t (m->data[1] & 127) }, (m->data[2] & 127) / 127.0f);
-            else if ((m->data[0] & 0xf0) == 0xb0 && m->data[1] == 120 && m->data[2] == 0)
-                p.engine.hostChoke ({ -1, ch, -1 });
-            // CC 123 and NOTE_OFF release one-shots naturally.
+                p.engine.hostNote ({ -1, ch, int16_t (m->data[1]) }, m->data[2] / 127.0f);
+            else if ((m->data[0] & 0xf0) == 0xb0 && m->data[2] == 0)
+            {
+#if defined(FOUNDRY_SP16) || defined(FOUNDRY_DESKTOP)
+                // All Sound Off cuts this channel. All Notes Off releases one-shots naturally.
+                if (m->data[1] == 120) p.engine.hostChoke ({ -1, ch, -1 });
 #else
-            if ((m->data[0] & 0xf0) == 0x90 && m->data[2] > 0)
-                p.engine.note (m->data[1] & 0x7f, (float) (m->data[2] & 0x7f) / 127.0f);
-            // A raw-MIDI host's panic (the CLAP host sends these as chokes too): every voice fades.
-            else if ((m->data[0] & 0xf0) == 0xb0 && ((m->data[1] & 0x7f) == 120 || (m->data[1] & 0x7f) == 123))
-                p.engine.chokeKey (-1);
+                // Melodee uses both messages for a kit-wide panic.
+                if (m->data[1] == 120 || m->data[1] == 123)
+                {
+                    p.auditions.discard();
+                    p.engine.hostChoke ({});
+                }
 #endif
+            }
             break;
         }
         default: break;
@@ -224,7 +260,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
 {
     auto& p = of (plugin);
 #ifdef FOUNDRY_SP16
-    p.edits.send (p.host, out);
+    p.edits.send (p.host, in, out);
 #else
     (void) out;
 #endif
@@ -233,7 +269,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
     {
         const auto* e = in->get (in, i);
         // Outside process the engine is not running: only values are kept.
-        if (e->space_id == CLAP_CORE_EVENT_SPACE_ID && e->type == CLAP_EVENT_PARAM_VALUE)
+        if (e->space_id == CLAP_CORE_EVENT_SPACE_ID && e->type == CLAP_EVENT_PARAM_VALUE && e->size >= sizeof (clap_event_param_value))
         {
             const auto* v = reinterpret_cast<const clap_event_param_value*> (e);
             const int index = paramIndex (v->param_id);
@@ -287,13 +323,11 @@ void setAll (Plugin& p, const float* values)
 {
 #ifdef FOUNDRY_SP16
     finishEdit (p, false);
-    p.edits.generation.fetch_add (1, std::memory_order_acq_rel);
 #endif
+    p.generation().fetch_add (1, std::memory_order_acq_rel);
     for (uint32_t i = 0; i < paramCount; ++i)
         p.values[i].store (values[i], std::memory_order_relaxed);
-#ifdef FOUNDRY_SP16
-    p.edits.generation.fetch_add (1, std::memory_order_release);
-#endif
+    p.generation().fetch_add (1, std::memory_order_release);
     p.mainChanged.store (true, std::memory_order_release);
     p.askPaint();
     if (! p.active) // not processing: the engine takes them now; otherwise at the next block
@@ -463,7 +497,7 @@ void pluginDestroy (const clap_plugin* plugin)
 
 bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t maxFrames)
 {
-    if (! std::isfinite (rate) || rate <= 0.0)
+    if (!std::isfinite (rate) || rate < 8000.0 || rate > 768000.0)
         return false;
     auto& p = of (plugin);
     p.engine.prepare (rate, maxFrames);
@@ -511,53 +545,26 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     }
 
 #ifdef FOUNDRY_SP16
-    p.edits.send (p.host, process->out_events);
+    p.edits.send (p.host, process->in_events, process->out_events);
+#endif
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
     {
         // A concurrent preset must reach the engine in one piece. Never spin in audio.
-        const unsigned generation = p.edits.generation.load (std::memory_order_acquire);
+        const unsigned generation = p.generation().load (std::memory_order_acquire);
         float snapshot[paramCount];
         for (uint32_t i = 0; i < paramCount; ++i) snapshot[i] = p.values[i].load (std::memory_order_relaxed);
         std::atomic_thread_fence (std::memory_order_acquire);
-        if ((generation & 1) || generation != p.edits.generation.load (std::memory_order_relaxed))
+        if ((generation & 1) || generation != p.generation().load (std::memory_order_relaxed))
             p.mainChanged.store (true, std::memory_order_release);
         else
             for (uint32_t i = 0; i < paramCount; ++i)
                 if (snapshot[i] != p.applied[i])
                     p.applied[i] = snapshot[i], p.engine.set (table().rows[i].id, snapshot[i]);
     }
-#else
-    // Values the main thread changed (a state loaded while playing): looked through only when it wrote some.
-    if (p.mainChanged.exchange (false, std::memory_order_acquire))
-        for (uint32_t i = 0; i < paramCount; ++i)
-        {
-            const float v = p.values[i].load (std::memory_order_relaxed);
-            if (v != p.applied[i])
-                p.applied[i] = v, p.engine.set (table().rows[i].id, v);
-        }
-
-#endif
-
     // The host's transport first: notes at the block's first frame read the song's place (chance, cycles).
-    if (const auto* t = process->transport)
-    {
-        const bool playing = (t->flags & CLAP_TRANSPORT_IS_PLAYING) != 0;
-        const bool placed = (t->flags & CLAP_TRANSPORT_HAS_BEATS_TIMELINE) != 0;
-        const double bpm = (t->flags & CLAP_TRANSPORT_HAS_TEMPO) && std::isfinite (t->tempo) && t->tempo > 0.0
-                               ? std::min (std::max (t->tempo, 1.0), 1000.0) : 120.0;
-        const double beats = placed ? (double) t->song_pos_beats / (double) CLAP_BEATTIME_FACTOR : __builtin_nan ("");
-        double bar = 4.0;
-        if ((t->flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) && t->tsig_num > 0 && t->tsig_denom > 0)
-            bar = 4.0 * t->tsig_num / t->tsig_denom;
-        p.engine.transport (playing, beats, bpm, bar);
-    }
-    else
-        p.engine.transport (false, __builtin_nan (""), 0.0, 4.0);
+    updateTransport (p, process->transport);
 
     auto audition = [&] (int v) { p.engine.playVoice (v, 104.0f / 127.0f, 0.0f, true); };
-#ifndef FOUNDRY_SP16
-    p.auditions.take (audition);
-#endif
 
     const auto* in = process->in_events;
     const uint32_t count = in != nullptr ? in->size (in) : 0;
@@ -573,9 +580,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
             handle (p, e);
             ++next;
         }
-#ifdef FOUNDRY_SP16
         if (!done) p.auditions.take (audition);
-#endif
         uint32_t until = frames;
         if (next < count)
             until = std::min<uint32_t> (frames, std::max<uint32_t> (in->get (in, next)->time, done + 1));
@@ -589,6 +594,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         p.blockChanged = false;
         p.askPaint();
     }
+#if !defined(FOUNDRY_SP16) && !defined(FOUNDRY_DESKTOP)
+    // The MPC idle gate watches only the stereo mix. Keep time running through
+    // silent gaps before delayed hits, echoes and hits heard only on SC Key.
+    if (!p.engine.playing && !p.engine.idle() && p.host->request_process)
+        p.host->request_process (p.host);
+#endif
     return CLAP_PROCESS_CONTINUE;
 }
 
@@ -632,8 +643,21 @@ const melodee_screen_t screenExtension { screenDraw, screenInput, screenControls
 
 #endif
 
+#ifdef FOUNDRY_DESKTOP
+} // namespace
+} // namespace foundry
+#include "tiles.h"
+namespace foundry
+{
+namespace
+{
+#endif
+
 const void* pluginExtension (const clap_plugin*, const char* id)
 {
+#ifdef FOUNDRY_DESKTOP
+    if (std::strcmp (id, CLAP_EXT_HDSLAVE_TILES) == 0) return &tilesExtension;
+#endif
 #ifdef FOUNDRY_SP16
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &screen2;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &screen1;

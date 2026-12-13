@@ -38,12 +38,13 @@ $(OUT)/host: tests/host.cpp tests/wav.h src/melodee_screen.h src/fx.h src/dsp.h 
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include tests/host.cpp -ldl -o $@
 
-$(OUT)/fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h Makefile
+$(OUT)/fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h tests/audio_checks.h Makefile
 	@mkdir -p $(OUT)
 	$(CXX) -std=c++17 -O2 $(WARN) -Ithird_party/clap/include tests/fingerprint.cpp -ldl -o $@
 
 test: $(OUT)/Foundry.clap $(OUT)/host $(OUT)/fingerprint
 	$(OUT)/host $(OUT)/Foundry.clap $(OUT)
+	$(OUT)/fingerprint $(OUT)/Foundry.clap --audio
 	$(OUT)/fingerprint $(OUT)/Foundry.clap tests/fingerprint.txt > /dev/null
 
 # The sound's hashes after a change meant to change the sound (see tests/fingerprint.cpp).
@@ -66,6 +67,7 @@ sanitize: $(OUT)/screen-art.h
 	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include tests/host.cpp -ldl -o $(OUT)/asan/host
 	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include tests/fingerprint.cpp -ldl -o $(OUT)/asan/fingerprint
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/host $(OUT)/asan/Foundry.clap $(OUT)/asan
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/fingerprint $(OUT)/asan/Foundry.clap --audio
 	@ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 \
 	    $(OUT)/asan/fingerprint $(OUT)/asan/Foundry.clap tests/fingerprint.txt > $(OUT)/asan/fingerprint.log 2>&1; \
 	    rc=$$?; if [ $$rc -gt 1 ]; then cat $(OUT)/asan/fingerprint.log; exit $$rc; fi; echo "sanitize: every fingerprint scenario ran clean"
@@ -76,7 +78,7 @@ clean:
 # SP-16. Bake the art with the build machine's compiler, then cross-compile the plug-in.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.0-sp16.6"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.1-sp16.1"' -Ithird_party/sp16plugins
 SP16_FONTS := assets/fonts/BarlowCondensed-BoldItalic.ttf assets/fonts/Barlow-SemiBold.ttf
 SP16_HEADERS := $(HEADERS) $(OUT)/sp16-art.h $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
@@ -100,7 +102,7 @@ $(OUT)/preview/data/driftos/Plugins/Foundry.clap: $(SOURCES) $(SP16_HEADERS) src
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(SP16_FLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-$(OUT)/sp16-fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h Makefile
+$(OUT)/sp16-fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h tests/audio_checks.h Makefile
 	@mkdir -p $(OUT)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) $< -static-libstdc++ -static-libgcc -ldl -o $@
 
@@ -112,4 +114,5 @@ sp16-test: sp16 $(OUT)/sp16-host $(OUT)/sp16-fingerprint
 	@mkdir -p $(OUT)/sp16
 	sp16-check-glibc $(OUT)/Foundry-sp16.clap
 	$(SP16_RUN) $(OUT)/sp16-host $(OUT)/Foundry-sp16.clap $(OUT)/sp16
+	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap --audio
 	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap tests/fingerprint-sp16.txt > $(OUT)/sp16/fingerprint.log

@@ -59,7 +59,13 @@ struct Reverb
     void clear()
     {
         for (int i = 0; i < lines; ++i)
-            std::fill (buf[i].begin(), buf[i].end(), 0.0f), lp[i] = 0.0f;
+        {
+            std::fill (buf[i].begin(), buf[i].end(), 0.0f);
+            lp[i] = 0.0f;
+            w[i] = 0;
+            modPh[i] = 0.13f * (float) i;
+        }
+        preW = apW[0] = apW[1] = 0;
         for (auto& a : ap)
             std::fill (a.begin(), a.end(), 0.0f);
         std::fill (pre.begin(), pre.end(), 0.0f);
@@ -147,13 +153,19 @@ struct Reverb
                     line[i][size[i] + w[i]] = into; // the guards keep up
                 w[i] = w[i] + 1 == size[i] ? 0 : w[i] + 1;
             }
-            const float l = (d[0] - d[2] + d[4] - d[6]) * 0.5f * level, rr = (d[1] - d[3] + d[5] - d[7]) * 0.5f * level;
-            left[s] += l;
-            right[s] += rr;
+            // Level mutes the return. The feedback network must still decay.
+            const float l = (d[0] - d[2] + d[4] - d[6]) * 0.5f, rr = (d[1] - d[3] + d[5] - d[7]) * 0.5f;
+            left[s] += l * level;
+            right[s] += rr * level;
             if (x == 0.0f && std::fabs (l) + std::fabs (rr) < 1e-7f)
             {
                 if (++quiet > sleepAfter)
-                    asleep = true; // from the next call; this call's remaining samples are still taken
+                {
+                    // Stop exactly here even if the next hit is in this call.
+                    while (s + 1 < n && in[s + 1] == 0.0f) ++s;
+                    asleep = s + 1 == n;
+                    if (!asleep) quiet = 0;
+                }
             }
             else
                 quiet = 0, asleep = false;
@@ -190,7 +202,7 @@ struct Delay
     {
         std::fill (bl.begin(), bl.end(), 0.0f);
         std::fill (br.begin(), br.end(), 0.0f);
-        lpL = lpR = hpL = hpR = 0.0f;
+        lpL = lpR = hpL = hpR = wow = 0.0f;
         w = 0;
         asleep = true;
         quiet = 0;
@@ -252,10 +264,12 @@ struct Delay
                 bl[(size_t) w] = x + feedback * fr;
                 br[(size_t) w] = feedback * fl;
             }
-            else if (mode == 2)
-                bl[(size_t) w] = x + feedback * tanhFast (1.2f * fl) * 0.95f;
             else
-                bl[(size_t) w] = x + feedback * fl;
+            {
+                // The write head and history length advance for both channels.
+                br[(size_t) w] = 0.0f;
+                bl[(size_t) w] = mode == 2 ? x + feedback * tanhFast (1.2f * fl) * 0.95f : x + feedback * fl;
+            }
             if (w < 2) // the guards keep up
                 bl[(size_t) (size + w)] = bl[(size_t) w], br[(size_t) (size + w)] = br[(size_t) w];
             w = w + 1 == size ? 0 : w + 1;
@@ -266,13 +280,17 @@ struct Delay
             if (x == 0.0f && std::fabs (yl) + std::fabs (yr) < 1e-7f)
             {
                 if (++quiet > sleepAfter)
-                    asleep = true; // from the next call; this call's remaining samples are still taken
+                {
+                    real = std::min (quiet, size);
+                    // Stop exactly here even if the next hit is in this call.
+                    while (s + 1 < n && in[s + 1] == 0.0f) ++s;
+                    asleep = s + 1 == n;
+                    if (!asleep) quiet = 0, cur = target;
+                }
             }
             else
                 quiet = 0, asleep = false;
         }
-        if (asleep)
-            real = std::min (quiet, size); // the silence it wrote; before that, what it played before going quiet
     }
 };
 } // namespace foundry

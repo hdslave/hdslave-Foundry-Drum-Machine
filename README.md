@@ -35,7 +35,7 @@ The SP-16 build uses the original voice engine, nine kits, 703 parameter IDs and
 
 [![Foundry on MPC Sample with callouts for its controls](docs/control-guides/mpc/overview.webp)](docs/control-guides/mpc/README.md)
 
-> **Desktop CLAP version (macOS & Windows):** A separate desktop CLAP build with all MPC screens on one interactive panel lives in [**`mac-clap/`**](mac-clap/) (`cd mac-clap && ./install-macos.sh`). Releases in this repo stay MPC Sample-only for now while the desktop builds are being finalized.
+> **Desktop CLAP version (macOS & Windows):** The desktop build uses the shared engine and puts all MPC screens on one interactive panel. See [**`mac-clap/`**](mac-clap/) (`cd mac-clap && ./install-macos.sh`). Releases in this repo stay MPC Sample-only for now while the desktop builds are being finalized.
 
 Built for the Akai MPC Sample running [Melodee](https://github.com/keremimo/melodee-sample) / [hdslaveOS](https://github.com/hdslave/hdslaveOS) (64-bit ARM Linux, Cortex-A55). Hosts list it as **hdslave Foundry** (id `com.hdslave.foundry`).
 
@@ -396,6 +396,29 @@ Still estimates:
 - the swing VCAs' drive and where their diodes let go (fitted to the decay points, not measured from the circuit);
 - the 606 style's mid tom and conga (the 606 has neither).
 
+## Audio checks
+
+Version 0.7.1 uses one engine for MPC Sample, SP-16, macOS and Windows. The desktop edition retains its own panel,
+MIDI Learn data and original 36–51 pad range when Keys Voice is off. Parameter IDs, preset keys, factory gains and
+saved state formats are unchanged. Supported sample rates are 8–768 kHz.
+
+A ringing voice filter and Bend's DC blocker now decay after the source stops. Short 606 open hats retain their burst
+and short 909 kicks retain the output coupling tail. Master Volume ramps for 2 ms when changed during playback.
+Live master filter switches crossfade for 2 ms, then retire the previous filter history. Delay advances both channels when changing modes. Reverb fades
+internally with its return turned down. The master clipper still permits intersample peaks over 0 dBTP. Allow
+headroom when mixing or converting the output.
+
+The 22 checks in `tests/audio_checks.h` run through the CLAP entry on every target. They include short releases,
+muted effects, tom retriggers with different block sizes, a dense roll, note IDs, panic, reset and a transport jump.
+The stand-alone command is `fingerprint PLUGIN.clap --audio`. Use `audio_test` for the desktop builds.
+
+Of the 94 reference renders on each ARM target, 69 retain their earlier hashes, including all 48 voice/model cases.
+The 25 intentional changes in 0.7.1 are as follows.
+
+- `preset-bent-808`, `chain-0` through `chain-3` and `random-0` through `random-15` include the newly audible processing tails.
+- `lfos` also exercises Bend crossing zero, which now clears its held value and DC state.
+- `effects-0` through `effects-2` reach the new sample-accurate effect sleep boundary.
+
 ## Cost on MPC Sample
 
 Instructions a 128-frame block takes, from `tools/bench.sh` (callgrind, its default 4-second runs; the
@@ -403,9 +426,9 @@ beat's per-block average depends on the run's length, so the duration is part of
 
 | Case | Instructions | Share of one A55 core at 1 instruction a cycle |
 |---|---|---|
-| All sixteen voices on every 1/16 with long decays, every effect, the compressor, analog filter and drive | about 583,000 | 12.1 % |
-| A beat (kick, snare, hats, clap) with reverb, delay and the compressor | about 129,000 | 2.7 % |
-| Stopped | about 3,700 | 0.08 % |
+| All sixteen voices on every 1/16 with long decays, every effect, the compressor, analog filter and drive | about 591,300 | 12.3 % |
+| A beat (kick, snare, hats, clap) with reverb, delay and the compressor | about 130,300 | 2.7 % |
+| Stopped | about 3,900 | 0.08 % |
 
 A voice costs nothing once it has died away, and the reverb and delay sleep while they have nothing to play. The
 hats' six oscillators are worked out four at a time on the NEON unit while XMod is at 0 (their default). A
@@ -416,7 +439,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Version `0.7.0-sp16.6` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Version `0.7.1-sp16.1` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -426,7 +449,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.0-sp16.6.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.1.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
@@ -440,8 +463,8 @@ node -e "require('sharp')('assets/sp16/foundry.svg').flatten({background:'#0c131
 
 The ARM tests check four-way drags across all 170 encoder pages, 96 mixer cells and eight LIVE readouts. They also exercise four XY pairs, interrupted gestures, preset changes and note choking.
 Rendering tests check panel margins, card colours and incremental redraws at the edges of the XY pad. They write panel captures
-and `Foundry-demo.wav` under `build/sp16/`. The 94 audio hashes in `tests/fingerprint-sp16.txt` come from the original
-0.7.0 engine at `1e3f949` built for ARMv7-A with the same GCC 11 floating-point options. The MPC has its own reference hashes.
+and `Foundry-demo.wav` under `build/sp16/`. The ARMv7-A build has 94 audio hashes in
+`tests/fingerprint-sp16.txt`. The MPC has its own reference hashes. See [Audio checks](#audio-checks) for the changes in 0.7.1.
 
 For the independent [conformance checker](https://github.com/hdslave/sp16plugins/tree/main/conformance), mount that SDK at
 `/sdk` and this repository at `/work` in the toolchain container. Run from `/work` after making the ZIP.
@@ -452,7 +475,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.0-sp16.6.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.1.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.
@@ -511,6 +534,6 @@ Copy `build/Foundry.clap` to `Melodee/Plugins/hdslave/hdslave Foundry.clap` on t
 empty track: Stage, Plugin, hdslave, hdslave Foundry. Its pads become the kit. It needs only libc and libm (glibc 2.35 or
 older).
 
-Version 0.7.0: every pad bank (52-99, and the notes below 36) plays the same sixteen voices. Since 0.6.5 it uses the official screen extension on MPC and in the desktop wrapper. hdslaveOS reads the embedded
+Since 0.7.0 every pad bank (52-99, and the notes below 36) plays the same sixteen voices. Since 0.6.5 it uses the official screen extension on MPC and in the desktop wrapper. hdslaveOS reads the embedded
 A01–A16 drum map and can use Foundry’s second stereo output, SC Key, for the master compressor.
 Physical MPC testing is pending.

@@ -850,6 +850,12 @@ void PanelUI::mouseMove (float x, float y, uint32_t mods)
     }
 }
 
+void PanelUI::cancelDrag()
+{
+    moved_ = true; // release without the click action
+    mouseUp (0, 0, 0, 0);
+}
+
 void PanelUI::mouseUp (float, float, int, uint32_t mods)
 {
     if (drag_ == Drag::None)

@@ -78,7 +78,7 @@ struct Voice
     const VoiceSpec* spec = &voiceSpecs[0];
     Type type = Type::kick;
     float p[V::count] {};
-    bool active = false;
+    bool active = false, draining = false;
 
     // The hit in hand.
     uint8_t model = 0;
@@ -217,6 +217,11 @@ struct Voice
         }
         // Bend: its type (a place between four characters) and depth.
         bendDepth = clampf (p[V::bend] + (target == lfoBend ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
+        if (bendOn && bendDepth == 0.0f)
+        {
+            bendHeld = bendCount = 0.0f;
+            dc.clear();
+        }
         bendOn = bendDepth > 0.0f;
         if (bendOn)
         {
@@ -227,6 +232,8 @@ struct Voice
         const float drive = clampf (p[V::drive] + (target == lfoDrive ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
         driveGain = 1.0f + 7.0f * drive;
         driveNorm = drive > 0.0f ? 1.0f / tanhFast (driveGain) : 1.0f;
+        if (filterMode && p[V::filter] == 0.0f)
+            flt.clear();
         filterMode = (uint8_t) p[V::filter];
         bendMix = p[V::bendMix];
         inverse = p[V::phase] > 0.5f;
@@ -265,13 +272,13 @@ struct Voice
     // `velocity` 0..1 after the curve; `accent` how far the accent lifts it (0 none); `transpose` semitones.
     void trigger (float velocity, float accent, float transpose, const Shared& sh)
     {
-        const bool wasActive = active && ! fading; // a fading voice is cleared below: its hit starts from silence
-        if (fading)
+        const bool wasActive = active && !fading && !draining;
+        if (fading || draining)
         {
             clearState(); // a choked voice's tail is gone, not back at full,
             declick = lastOut, declickCoef = std::exp (-sh.invRate / 0.002f); // and its last sample eases out
         }
-        fading = false;
+        fading = draining = false;
         fade = 1.0f;
 #ifdef FOUNDRY_SP16
         hostFadeLimit = 1.0f;
@@ -329,8 +336,12 @@ struct Voice
     // tick ends (`tickEnd`), so the sample it stops on does not depend on how the host cut its blocks.
     void render (float* out, int n, const Shared& sh, bool tickEnd)
     {
-        bool alive = true;
-        switch (type)
+        // Once the source finishes, flush the processing chain with silence. Advancing
+        // oscillators or noise here would change the start of the next strike.
+        bool alive = false;
+        if (draining)
+            std::fill_n (out, n, 0.0f);
+        else switch (type)
         {
             case Type::kick: alive = renderKick (out, n); break;
             case Type::rim: alive = renderRim (out, n); break;
@@ -360,16 +371,31 @@ struct Voice
                     d *= fadeCoef;
                 out[i] += d;
             }
-            declick = std::fabs (d) < 1e-7f ? 0.0f : d;
+            declick = tickEnd && std::fabs (d) < 1e-7f ? 0.0f : d;
         }
         lastOut = out[n - 1];
-        if (tickEnd && (! alive || (fading && fade < 1e-4f)))
+        if (tickEnd && (!alive || (fading && fade < 1e-4f)))
         {
-            active = false;
-            fading = false;
+            if (needsDrain())
+            {
+                draining = true;
+                return;
+            }
+            active = fading = draining = false;
             clearState();
             declick = lastOut = 0.0f;
         }
+    }
+
+    // Keep the cold end-of-hit path separate from the oscillator loops.
+    [[gnu::noinline]] bool needsDrain() const
+    {
+        // Check the stored energy as well as the output. A resonant filter
+        // can cross zero with much of its tail still to come.
+        if (fading && fade < 1e-4f) return false;
+        return (filterMode && std::fabs (flt.ic1) + std::fabs (flt.ic2) > 1e-5f)
+            || (bendOn && (std::fabs (dc.y1) > 1e-5f || (bendPos >= 2.0f && bendHeld != 0.0f)))
+            || std::fabs (declick) > 1e-5f;
     }
 
     // The LFO moved the pitch: oscillators, resonators and filters that are not retuned every sample take the new one.
@@ -495,7 +521,8 @@ struct Voice
                 lp[0] += (click - lp[0]) * lpa[0];
                 out[i] = y + lp[0];
             }
-            return e[0] + e[3] > silent || e[2] > silent || std::fabs (lp[0]) > silent;
+            return e[0] + e[3] > silent || e[2] > silent || std::fabs (lp[0]) > silent
+                || std::fabs (lp[1]) > silent;
         }
         const bool is808 = model == m808;
         const float sigh = x[3], asym = x[4];
@@ -882,7 +909,7 @@ struct Voice
             for (int i = 0; i < n; ++i)
             {
                 float o = out[i];
-                if (click)
+                if (e[2] > 0.0f)
                 {
                     o += e[2] * (0.6f + 0.5f * clickNoise.next());
                     e[2] *= ec[2];
@@ -1123,7 +1150,8 @@ struct Voice
             }
             out[i] = y;
         }
-        return e[0] > std::fmax (silent, x[12]) || (cymbal && (e[1] > std::fmax (silent, x[12]) || e[2] > silent));
+        return e[0] > std::fmax (silent, x[12]) || (!is808 && e[1] > silent)
+            || (cymbal && is808 && (e[1] > std::fmax (silent, x[12]) || e[2] > silent));
     }
 
     // --- Cowbell --------------------------------------------------------------------------------------------------

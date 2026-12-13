@@ -16,11 +16,12 @@ set(SLUG "foundry")
 
 # Compile inner plugin DSP/screen with clap_entry renamed to hdslave_inner_clap_entry
 add_library(${SLUG}_inner OBJECT
-    "${CMAKE_SOURCE_DIR}/src/foundry.cpp"
+    "${CMAKE_SOURCE_DIR}/../src/foundry.cpp"
 )
-target_compile_definitions(${SLUG}_inner PRIVATE clap_entry=hdslave_inner_clap_entry)
+target_compile_definitions(${SLUG}_inner PRIVATE FOUNDRY_DESKTOP CLAP_EXPORT= clap_entry=hdslave_inner_clap_entry)
 target_include_directories(${SLUG}_inner PRIVATE
     "${CLAP_INCLUDE_DIR}"
+    "${CMAKE_SOURCE_DIR}/../src"
     "${CMAKE_SOURCE_DIR}/src"
     "${DESKTOP_DIR}"
 )
@@ -105,3 +106,12 @@ target_include_directories(host_test PRIVATE "${CLAP_INCLUDE_DIR}")
 if(APPLE)
     target_link_libraries(host_test PRIVATE dl)
 endif()
+
+# Exercise the same DSP fixtures through the desktop wrapper.
+if(MINGW)
+    # The target machine need not have the compiler's runtime DLLs.
+    target_link_options(Foundry PRIVATE -static)
+endif()
+add_executable(audio_test "../tests/fingerprint.cpp")
+target_include_directories(audio_test PRIVATE "${CMAKE_SOURCE_DIR}/../third_party/clap/include")
+target_link_libraries(audio_test PRIVATE ${CMAKE_DL_LIBS})

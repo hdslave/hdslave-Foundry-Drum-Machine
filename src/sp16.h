@@ -5,6 +5,7 @@
 #include <clap/clap.h>
 #include <sixteen/screen.h>
 #include <sixteen/screen-v1.h>
+#include <bitset>
 #include <memory>
 
 namespace foundry::sp16
@@ -172,7 +173,7 @@ struct Editor
 // if the host is temporarily out of output slots. Only the consumer advances 'read'.
 struct Edits
 {
-    struct Event { clap_id id; uint16_t type; float value; unsigned generation; };
+    struct Event { clap_id id; uint16_t type; float value; unsigned generation; bool cancelled = false; };
     static constexpr unsigned capacity = 256;
     Event items[capacity] {};
     std::atomic<unsigned> written { 0 }, read { 0 }, generation { 0 };
@@ -203,18 +204,38 @@ struct Edits
         }
         return true;
     }
-    void send (const clap_host* host, const clap_output_events* out)
+    void send (const clap_host* host, const clap_input_events* in, const clap_output_events* out)
     {
         const unsigned end = written.load (std::memory_order_acquire);
         unsigned r = read.load (std::memory_order_relaxed);
         if (r == end) return;
+        // A newer host write wins even if the output queue refuses a gesture
+        // and we have to retry it later. Only the consumer owns these slots.
+        if (in)
+        {
+            std::bitset<paramCount> changed;
+            const unsigned count = in->size (in);
+            for (unsigned i = 0; i < count; ++i)
+            {
+                const auto* h = in->get (in, i);
+                if (h->space_id != CLAP_CORE_EVENT_SPACE_ID || h->type != CLAP_EVENT_PARAM_VALUE
+                    || h->size < sizeof (clap_event_param_value)) continue;
+                const int index = paramIndex (reinterpret_cast<const clap_event_param_value*> (h)->param_id);
+                if (index >= 0) changed[index] = true;
+            }
+            for (unsigned i = r; i != end; ++i)
+            {
+                auto& e = items[i % capacity];
+                if (e.type == CLAP_EVENT_PARAM_VALUE && changed[paramIndex (e.id)]) e.cancelled = true;
+            }
+        }
         while (r != end && out && out->try_push)
         {
             const Event& e = items[r % capacity];
             if (e.type == CLAP_EVENT_PARAM_VALUE)
             {
                 // A preset or state supersedes outstanding values, but not the gesture brackets.
-                if (e.generation == generation.load (std::memory_order_acquire))
+                if (!e.cancelled && e.generation == generation.load (std::memory_order_acquire))
                 {
                     clap_event_param_value event {};
                     event.header = { sizeof event, 0, CLAP_CORE_EVENT_SPACE_ID, e.type, CLAP_EVENT_IS_LIVE };

@@ -5,7 +5,8 @@ Separate desktop CLAP build of **hdslave Foundry** for **FL Studio** (2024+) and
 ![Foundry drum pads and voice controls during a drum pattern](assets/desktop-preview.webp)
 
 - **Multi-Screen MPC Dashboard:** displays all of hdslave Foundry's native MPC screens simultaneously on one resizable Retina/HiDPI panel (with the hardware `K1`–`K3` footer panels removed) and direct mouse, trackpad, and touch control over every parameter, plot, sequencer, and pad.
-- **Standalone from the MPC Sample build:** this directory is completely separate from the MPC Sample build in the repository root (`../src`, `../build.sh`). GitHub releases remain MPC Sample-only for now while the desktop builds are being finalized.
+- **Shared audio engine.** Starting with 0.7.1, CMake compiles the same [source](../src) as the MPC and SP-16 plug-ins. Build from the complete checkout. This directory owns the desktop shell, panel artwork and MIDI Learn mappings. The desktop pad range stays at notes 36–51 when Keys Voice is off.
+- **Host checks.** Both build scripts run offscreen panel, automation, controller, preset and state tests plus the [audio checks](../README.md#audio-checks). A failed test stops the script.
 
 ## hdslave plug-in license
 
@@ -24,6 +25,8 @@ cd mac-clap
 `install-macos.sh` builds, ad-hoc signs, tests, and installs `Foundry.clap` to `/Library/Audio/Plug-Ins/CLAP/` (pass `--user` to install to `~/Library/Audio/Plug-Ins/CLAP/`). Quit and reopen FL Studio after reinstalling so macOS reloads the updated bundle.
 
 ## Build (Windows x64)
+
+The PowerShell build uses Visual Studio with the ClangCL toolset for the shared vector DSP code. Install the C++ Clang tools component and CMake before building.
 
 ```powershell
 cd mac-clap

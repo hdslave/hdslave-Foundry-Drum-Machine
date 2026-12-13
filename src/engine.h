@@ -18,7 +18,6 @@
 
 namespace foundry
 {
-#ifdef FOUNDRY_SP16
 // Keep the originating note with each strike, including delayed and linked layers.
 // A choke for an old note must not cut the same drum's newer strike.
 struct NoteAddress
@@ -31,21 +30,20 @@ struct NoteAddress
             && (target.key < 0 || key == target.key);
     }
 };
-#endif
 
 struct Hit
 {
     int64_t due;
     float velocity, accent, transpose;
     uint32_t note; // the note it came from (its linked layers' hits share it)
-#ifdef FOUNDRY_SP16
     NoteAddress source {};
-#endif
 };
 
 struct Engine
 {
-    static constexpr int queueSize = 64;
+    // Even at 1000 BPM a 1/64 roll has at most 31 overlapping groups
+    // (88 ms of nudge/humanize + 7/8 of a half beat), plus 40 flam hits.
+    static constexpr int queueSize = 320;
 
     void* meterContext = nullptr;
     void (*meterStrike) (void*, int, float, uint64_t) = nullptr; // voice, strength, the hit's time in samples
@@ -64,7 +62,6 @@ struct Engine
     int queued[voiceCount] {};
     int64_t nextDue = INT64_MAX;
     uint32_t stoppedHits[voiceCount] {};
-#ifdef FOUNDRY_SP16
     NoteAddress origin, sounding[voiceCount];
     void hostNote (NoteAddress address, float velocity)
     {
@@ -74,22 +71,35 @@ struct Engine
     }
     void hostChoke (NoteAddress target)
     {
+#ifdef FOUNDRY_SP16
         const float limit = decayCoef (0.013f, (float) rate);
+#endif
+        auto matches = [&] (NoteAddress source) {
+#if !defined(FOUNDRY_SP16) && !defined(FOUNDRY_DESKTOP)
+            // The MPC sends bank aliases for a pad cut. An explicit note ID
+            // still means the original strike, even after a bank change.
+            if (target.id == -1 && target.key >= 0 && source.key >= 0 && !m[M::keyMap] && !m[M::keysVoice]
+                && padSlot (target.key) == padSlot (source.key))
+                source.key = target.key;
+#endif
+            return source.matches (target);
+        };
         for (int v = 0; v < voiceCount; ++v)
         {
-            if (sounding[v].matches (target))
+            if (matches (sounding[v]))
             {
                 voices[v].choke();
+#ifdef FOUNDRY_SP16
                 voices[v].hostFadeLimit = limit;
+#endif
             }
             int keep = 0;
             for (int j = 0; j < queued[v]; ++j)
-                if (!queue[v][j].source.matches (target)) queue[v][keep++] = queue[v][j];
+                if (!matches (queue[v][j].source)) queue[v][keep++] = queue[v][j];
             queued[v] = keep;
         }
         findNextDue();
     }
-#endif
     uint32_t notes = 0; // notes played, numbering their hits
 
     // The host's transport: the song's place is anchored to a sample and counted on from it, so it does not wobble
@@ -107,7 +117,12 @@ struct Engine
     int scVoice = -1; // the side-chain source, -1 none
     Svf afx[2];
     int afxMode = 0;
+    Svf previousFilter[2];
+    int previousMode = 0, switchLeft = 0, switchLength = 1;
+    float switchScale = 1.0f;
     float afxDrive = 1.0f, afxNorm = 1.0f, volume = 1.0f;
+    float gain = 1.0f, gainStep = 0.0f;
+    int gainFrames = 0;
     int clip = 1;
     int8_t gmVoice[128];
 
@@ -134,6 +149,8 @@ struct Engine
     void prepare (double sampleRate, uint32_t)
     {
         rate = sampleRate;
+        switchLength = std::max (1, (int) (0.002 * rate));
+        switchScale = 1.0f / (float) switchLength;
         sh.rate = (float) rate;
         sh.invRate = (float) (1.0 / rate);
         reverb.prepare ((float) rate);
@@ -145,8 +162,23 @@ struct Engine
 
     void reset()
     {
-        for (auto& v : voices)
-            v.active = false, v.fading = false, v.clearState(), v.declick = v.lastOut = 0.0f;
+        now = anchorSample = 0;
+        anchorBeats = playBar = 0.0;
+        playing = tickIdle = false;
+        notes = 0;
+        origin = {};
+        sh.duck = 0.0f;
+        gain = volume;
+        gainFrames = switchLeft = 0;
+        for (int i = 0; i < voiceCount; ++i)
+        {
+            Voice fresh;
+            fresh.init (i);
+            std::copy_n (voices[i].p, V::count, fresh.p);
+            voices[i] = fresh;
+            sounding[i] = {};
+            stoppedHits[i] = 0;
+        }
         std::fill (queued, queued + voiceCount, 0);
         nextDue = INT64_MAX;
         reverb.clear();
@@ -208,7 +240,24 @@ struct Engine
         if (moved (M::afxFilter) || moved (M::afxReso) || moved (M::afxDrive))
         {
             const float f = m[M::afxFilter];
-            afxMode = std::fabs (f) < 0.01f ? 0 : (f < 0.0f ? 1 : 2);
+            const int mode = std::fabs (f) < 0.01f ? 0 : (f < 0.0f ? 1 : 2);
+            if (mode != afxMode)
+            {
+                // Crossfade only a live change of path. Both sides keep running
+                // during the fade. Reverse it if the control bounces back.
+                const bool reverse = switchLeft && mode == previousMode;
+                if (reverse)
+                    switchLeft = switchLength - switchLeft;
+                else
+                    switchLeft = (now && !tickIdle) ? switchLength : 0;
+                previousMode = afxMode;
+                afxMode = mode;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    std::swap (afx[ch], previousFilter[ch]);
+                    if (!reverse) afx[ch].clear();
+                }
+            }
             if (afxMode != 0)
             {
                 const float hz = f < 0.0f ? afxLowPassHz (f) : afxHighPassHz (f);
@@ -219,7 +268,20 @@ struct Engine
             afxNorm = m[M::afxDrive] > 0.0f ? 1.0f / tanhFast (afxDrive) : 1.0f;
         }
         if (moved (M::volume))
+        {
             volume = dbGain (m[M::volume]);
+            if (now == 0 || tickIdle)
+            {
+                gain = volume;
+                gainFrames = 0;
+            }
+            else
+            {
+                // A two-millisecond ramp, including when crossing the mute detent.
+                gainFrames = std::max (1, (int) (0.002 * rate));
+                gainStep = (volume - gain) / (float) gainFrames;
+            }
+        }
         clip = (int) m[M::clip];
         for (uint32_t i = 0; i < M::count; ++i)
             appliedM[i] = m[i];
@@ -286,8 +348,10 @@ struct Engine
         int v = gm ? gmVoice[key & 127] : (key >= 36 && key < 36 + voiceCount ? (int) padVoice[key - 36] : -1);
         if (v >= 0)
             return v;
-        if (! gm && keys <= 0)
+#ifndef FOUNDRY_DESKTOP
+        if (!gm && keys <= 0)
             return (int) padVoice[padSlot (key)];
+#endif
         if (keys <= 0 || (gm && key < 84))
             return -1;
         transpose = (float) (key - (gm ? 96 : 60));
@@ -315,23 +379,6 @@ struct Engine
         for (int u = 0; u < voiceCount; ++u)
             if (u != v && (int) voices[u].p[V::link] == v + 1)
                 hitVoice (u, velocity, transpose, note, late, softer, audition);
-    }
-
-    // A choke from the host (a pad cut): the voice and the voices linked to it fade, and their waiting hits go.
-    // Key -1: every voice.
-    void chokeKey (int key)
-    {
-        float transpose = 0.0f;
-        const int v = key < 0 ? -1 : voiceOf (key, transpose);
-        if (v < 0 && key >= 0)
-            return;
-        for (int u = 0; u < voiceCount; ++u)
-            if (key < 0 || u == v || (int) voices[u].p[V::link] == v + 1)
-            {
-                voices[u].choke();
-                queued[u] = 0;
-            }
-        findNextDue();
     }
 
     // The bar a place in the song is in, counted from its top. A note a hair before a bar line (a host that puts
@@ -405,9 +452,7 @@ struct Engine
         while (at > 0 && queue[v][at - 1].due > h.due)
             queue[v][at] = queue[v][at - 1], --at;
         queue[v][at] = h;
-#ifdef FOUNDRY_SP16
         queue[v][at].source = origin;
-#endif
         queued[v] = n + 1;
         nextDue = std::min (nextDue, h.due);
     }
@@ -452,9 +497,7 @@ struct Engine
                 if (u != v && ! ((firing >> u) & 1u) && (int) voices[u].p[V::choke] == group)
                     voices[u].choke();
         sh.lfoBeats = lfoBeats();
-#ifdef FOUNDRY_SP16
         sounding[v] = h.source;
-#endif
         voice.trigger (h.velocity, h.accent, h.transpose, sh);
         if (meterStrike) meterStrike (meterContext, v, h.velocity, (uint64_t) now);
         tickIdle = false;
@@ -555,6 +598,8 @@ struct Engine
             mixL[i] = mixR[i] = revIn[i] = dlyIn[i] = key[i] = 0.0f;
         if (tickIdle)
         {
+            gain = volume;
+            gainFrames = 0;
             std::memset (left, 0, sizeof (float) * (size_t) n);
             if (right)
                 std::memset (right, 0, sizeof (float) * (size_t) n);
@@ -589,6 +634,12 @@ struct Engine
         }
         delay.process (dlyIn, mixL, mixR, revIn, n);
         reverb.process (revIn, mixL, mixR, n);
+        auto filter = [] (Svf& svf, int mode, float x) {
+            if (mode == 0) return x;
+            float low, band;
+            svf.run (x, low, band);
+            return mode == 1 ? low : x - svf.k * band - low;
+        };
         for (int i = 0; i < n; ++i)
         {
             float l = mixL[i], r = mixR[i];
@@ -605,17 +656,26 @@ struct Engine
             }
             else
                 compEnv = 0.0f;
-            if (afxMode != 0)
+            if (switchLeft)
             {
-                float low, band;
-                afx[0].run (l, low, band);
-                l = afxMode == 1 ? low : l - afx[0].k * band - low;
-                afx[1].run (r, low, band);
-                r = afxMode == 1 ? low : r - afx[1].k * band - low;
+                const float oldL = filter (previousFilter[0], previousMode, l);
+                const float oldR = filter (previousFilter[1], previousMode, r);
+                const float blend = (float) --switchLeft * switchScale;
+                l = filter (afx[0], afxMode, l);
+                r = filter (afx[1], afxMode, r);
+                l += blend * (oldL - l);
+                r += blend * (oldR - r);
+            }
+            else if (afxMode)
+            {
+                l = filter (afx[0], afxMode, l);
+                r = filter (afx[1], afxMode, r);
             }
             if (afxDrive > 1.0f)
                 l = tanhFast (l * afxDrive) * afxNorm, r = tanhFast (r * afxDrive) * afxNorm;
-            l *= volume, r *= volume;
+            if (gainFrames > 0)
+                gain = --gainFrames ? gain + gainStep : volume;
+            l *= gain, r *= gain;
             if (clip == 1)
                 l = softClip (l), r = softClip (r);
             else if (clip == 2)
@@ -642,7 +702,7 @@ struct Engine
         for (const auto& v : voices)
             if (v.active)
                 return false;
-        if (! reverb.asleep || ! delay.asleep || compEnv > 1e-9f)
+        if (switchLeft || !reverb.asleep || !delay.asleep || compEnv > 1e-9f)
             return false;
         for (const auto& f : afx)
             if (std::fabs (f.ic1) + std::fabs (f.ic2) > 1e-9f)

@@ -48,6 +48,8 @@ struct StrictHostCtx
     uint32_t lastOutTime = 0;
     int bareParamValues = 0;
     int outParamValues = 0;
+    int room = -1;
+    uint32_t flags = 0;
 };
 
 void checkHostPtr (const clap_host_t* h, const char* fn)
@@ -131,7 +133,8 @@ const clap_event_header_t* CLAP_ABI emptyInGet (const clap_input_events_t*, uint
 bool CLAP_ABI strictOutPush (const clap_output_events_t* list, const clap_event_header_t* h)
 {
     auto* ctx = static_cast<StrictHostCtx*> (list->ctx);
-    if (!ctx || !h) return false;
+    if (!ctx || !h || ctx->room == 0) return false;
+    if (ctx->room > 0) --ctx->room;
     if (h->time < ctx->lastOutTime)
     {
         std::fprintf (stderr, "FAIL: out_events non-monotonic time (%u < %u)!\n", h->time, ctx->lastOutTime);
@@ -141,12 +144,19 @@ bool CLAP_ABI strictOutPush (const clap_output_events_t* list, const clap_event_
     if (h->space_id == CLAP_CORE_EVENT_SPACE_ID)
     {
         if (h->type == CLAP_EVENT_PARAM_GESTURE_BEGIN)
+        {
+            if (ctx->openGesture != CLAP_INVALID_ID) std::abort();
             ctx->openGesture = reinterpret_cast<const clap_event_param_gesture_t*> (h)->param_id;
+        }
         else if (h->type == CLAP_EVENT_PARAM_GESTURE_END)
+        {
+            if (ctx->openGesture != reinterpret_cast<const clap_event_param_gesture_t*> (h)->param_id) std::abort();
             ctx->openGesture = CLAP_INVALID_ID;
+        }
         else if (h->type == CLAP_EVENT_PARAM_VALUE)
         {
             ++ctx->outParamValues;
+            ctx->flags = h->flags;
             const auto* pv = reinterpret_cast<const clap_event_param_value_t*> (h);
             if (ctx->openGesture != pv->param_id)
             {
@@ -309,6 +319,10 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
         return false;
     }
 
+    if (plug->activate (plug, 1, 1, 256)) return false;
+    double bogus;
+    if (params->text_to_value (plug, 0, "nan", &bogus) || params->text_to_value (plug, 0, "1e999", &bogus)) return false;
+
     // 4. Audio processing
     if (!plug->activate (plug, 48000.0, 32, 512) || !plug->start_processing (plug))
         return false;
@@ -402,25 +416,134 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
             if (plug->on_main_thread) plug->on_main_thread (plug);
         }
 
-        // Exercise live screen click/drag + process block to prove SafeOutputEvents brackets every tellHost push
-        dbg->ui_mouse (plug, 0, 200, 200, 0, 0, 0, 1);
-        dbg->ui_mouse (plug, 1, 260, 200, 0, 0, 0, 1);
-        dbg->ui_mouse (plug, 2, 260, 200, 0, 0, 0, 1);
-        dbg->ui_mouse (plug, 0, 200, 200, 0, 0, 0, 1);
-        dbg->ui_mouse (plug, 2, 200, 200, 0, 0, 0, 1);
-        ctx.lastOutTime = 0;
-        clap_process_t proc {};
-        proc.steady_time = 1024;
-        proc.frames_count = 256;
-        proc.audio_inputs = &inBuf;
-        proc.audio_inputs_count = 1;
-        proc.audio_outputs = &outBuf;
-        proc.audio_outputs_count = 1;
-        proc.in_events = &inEv;
-        proc.out_events = &outEv;
-        plug->process (plug, &proc);
-        if (plug->on_main_thread) plug->on_main_thread (plug);
+        // Lay out the controls before sending mouse events.
+        int w, h;
+        if (!dbg->ui_render (plug, 1400, 640, 1, &w, &h)) return false;
+        auto mouse = [&] (int kind, float x, float y) { dbg->ui_mouse (plug, kind, x, y, 0, 0, 0, 1); };
+        auto click = [&] (float x, float y) { mouse (0, x, y); mouse (2, x, y); };
+        auto drag = [&] { mouse (0, 550, 150); mouse (1, 550, 110); mouse (2, 550, 110); };
+        auto get = [&] (clap_id id) {
+            double v = 0;
+            if (!params->get_value (plug, id, &v)) std::abort();
+            return v;
+        };
+        auto flush = [&] (const clap_input_events_t* in) {
+            ctx.lastOutTime = 0;
+            params->flush (plug, in, &outEv);
+        };
+        auto run = [&] (const clap_input_events_t* in) {
+            ctx.lastOutTime = 0;
+            clap_process_t proc {};
+            proc.frames_count = 256;
+            proc.audio_outputs = &outBuf;
+            proc.audio_outputs_count = 1;
+            proc.in_events = in;
+            proc.out_events = &outEv;
+            if (plug->process (plug, &proc) == CLAP_PROCESS_ERROR) std::abort();
+            if (plug->on_main_thread) plug->on_main_thread (plug);
+        };
+#define REQUIRE(x) do { if (!(x)) { std::fprintf (stderr, "desktop test line %d: %s\n", __LINE__, #x); return false; } } while (0)
+        // Learn must ignore channel-mode commands. Exercise more than a full
+        // block of controller changes, with a distinct value at the end.
+        double start = get (0);
+        int dirty = ctx.stateDirtyCalls;
+        click (745, 25);
+        clap_event_midi_t midi { { sizeof (clap_event_midi_t), 0, 0, CLAP_EVENT_MIDI, 0 }, 0, { 0xb0, 120, 0 } };
+        clap_input_events_t cc { &midi.header, oneNoteSize, oneNoteGet };
+        run (&cc);
+        REQUIRE (get (0) == start);
+        midi.data[1] = 7;
+        run (&cc);
+        REQUIRE (get (0) == -60 && ctx.stateDirtyCalls > dirty && (ctx.flags & CLAP_EVENT_DONT_RECORD));
+        clap_event_midi_t pair[2] = { midi, midi };
+        pair[1].data[2] = 127;
+        clap_input_events_t dense { pair, [] (const clap_input_events_t*) -> uint32_t { return 8200; },
+            [] (const clap_input_events_t* list, uint32_t i) -> const clap_event_header_t* { return &static_cast<clap_event_midi_t*> (list->ctx)[i == 8199].header; } };
+        run (&dense);
+        REQUIRE (get (0) == 6 && ctx.openGesture == CLAP_INVALID_ID);
+        dirty = ctx.stateDirtyCalls;
+        click (830, 25);
+        run (&cc);
+        REQUIRE (get (0) == 6 && ctx.stateDirtyCalls > dirty);
 
+        // Reject a truncated CC table without loading the enclosed default kit.
+        MemStream broken = ms;
+        broken.readPos = 0;
+        broken.data.pop_back();
+        clap_istream_t truncated { &broken, MemStream::read };
+        REQUIRE (!state->load (plug, &truncated) && get (0) == 6);
+        auto restore = [&] { ms.readPos = 0; return state->load (plug, &is); };
+        REQUIRE (restore());
+        int before = ctx.outParamValues;
+        drag();
+        REQUIRE (restore());
+        run (&inEv);
+        REQUIRE (ctx.outParamValues == before);
+        drag();
+        REQUIRE (dbg->preset_load (plug, 0));
+        run (&inEv);
+        REQUIRE (ctx.outParamValues == before);
+        drag();
+        broken.readPos = 0;
+        REQUIRE (!state->load (plug, &truncated));
+        run (&inEv);
+        REQUIRE (ctx.outParamValues > before && ctx.openGesture == CLAP_INVALID_ID);
+        REQUIRE (restore());
+        for (int room : { 0, 1, 2 })
+        {
+            before = ctx.outParamValues;
+            drag();
+            ctx.room = room;
+            run (&inEv);
+            ctx.room = -1;
+            flush (&inEv);
+            REQUIRE (ctx.outParamValues == before + 1 && ctx.openGesture == CLAP_INVALID_ID);
+            REQUIRE (restore());
+        }
+        // Pump more than one UI queue of edits before allowing a flush.
+        mouse (0, 550, 150);
+        for (int move = 0; move < 2200; ++move) mouse (1, 550, 140 - 5 * (move & 1));
+        mouse (1, 550, 90); mouse (2, 550, 90);
+        run (&inEv);
+        REQUIRE (get (64) > 0 && ctx.openGesture == CLAP_INVALID_ID);
+        REQUIRE (restore());
+        // A newer host write supersedes a refused panel value.
+        before = ctx.outParamValues;
+        drag();
+        ctx.room = 1;
+        run (&inEv);
+        ctx.room = -1;
+        clap_event_param_value_t level { { sizeof (clap_event_param_value_t), 0, 0, CLAP_EVENT_PARAM_VALUE, 0 },
+                                         64, nullptr, -1, -1, -1, -1, -17 };
+        clap_input_events_t adjust { &level.header, oneNoteSize, oneNoteGet };
+        flush (&adjust);
+        REQUIRE (get (64) == -17 && ctx.outParamValues == before && ctx.openGesture == CLAP_INVALID_ID);
+        REQUIRE (restore());
+        mouse (0, 550, 150); mouse (1, 550, 110);
+        run (&inEv);
+        REQUIRE (restore());
+        mouse (1, 550, 90); mouse (2, 550, 90);
+        before = ctx.outParamValues;
+        run (&inEv);
+        REQUIRE (ctx.outParamValues == before && ctx.openGesture == CLAP_INVALID_ID);
+        // Flushing parameters must not consume the pad audition. The
+        // same-frame parameter takes effect before the pad is struck.
+        plug->reset (plug);
+        click (40, 243);
+        flush (&inEv);
+        level.param_id = 64;
+        level.value = -60;
+        run (&adjust);
+        for (float v : outL) REQUIRE (v == 0);
+        REQUIRE (restore());
+        plug->reset (plug);
+        click (40, 243);
+        flush (&inEv);
+        run (&inEv);
+        bool heard = false;
+        for (float v : outL) heard |= std::fabs (v) > .01;
+        REQUIRE (heard);
+#undef REQUIRE
         int pw = 0, ph = 0;
         const uint32_t* px = dbg->ui_render (plug, int (gw), int (gh), 1, &pw, &ph);
         if (!px || pw != int (gw) || ph != int (gh))

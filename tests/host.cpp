@@ -1917,6 +1917,25 @@ void testRetriggerFromFade()
 // past where each effect gives up, inside one 16-sample call, and its echo/tail must appear.
 void testFxSleepBoundary()
 {
+    // When stopped, the host can gate a plug-in whose main mix has been
+    // silent for half a second. Keep the one-second echo running until heard.
+    {
+        Instance i;
+        i.setup ({ { "CL Delay", 1 }, { "CL Decay", 0 }, { "Delay Time", 11 }, { "Delay Feedback", 0 }, { "Delay Level", 1 } });
+        int wake = processRequests;
+        std::vector<float> l, r;
+        i.render (54000, 128, l, r, [] (uint64_t) { return Transport {}; },
+            [&] (uint64_t at, uint32_t, Events& e) {
+                if (at == 0) e.note (0, CLAP_EVENT_NOTE_ON, 49, 1);
+                if (at > 24000 && at < 48000) CHECK (processRequests > wake);
+                wake = processRequests;
+            });
+        CHECK (peakOf (l, 48000) > .01);
+        i.plugin->reset (i.plugin);
+        wake = processRequests;
+        i.play (1024, {}, l, r);
+        CHECK (processRequests == wake && peakOf (l) == 0);
+    }
     float in[16] {}, left[16] {}, right[16] {}, rev[16] {};
     auto zeros16 = [&] { std::fill (std::begin (in), std::end (in), 0.0f); };
     {
@@ -1932,7 +1951,11 @@ void testFxSleepBoundary()
             d.process (in, left, right, rev, 1);
         CHECK (! d.asleep && d.quiet >= d.sleepAfter - 4);
         in[10] = 1.0f; // falls asleep about sample 5 of this call; the impulse at 10 must not be dropped
+        auto split = d;
         d.process (in, left, right, rev, 16);
+        float scratch[3] {};
+        for (int i = 0; i < 16; ++i) split.process (in+i, scratch, scratch+1, scratch+2, 1);
+        CHECK (split.w == d.w && split.real == d.real && split.quiet == d.quiet);
         zeros16();
         double peak = 0.0;
         for (int k = 0; k < 32; ++k)
@@ -1956,7 +1979,11 @@ void testFxSleepBoundary()
             reverbFx.process (in, left, right, 1);
         CHECK (! reverbFx.asleep && reverbFx.quiet >= reverbFx.sleepAfter - 4);
         in[10] = 1.0f;
+        auto split = reverbFx;
         reverbFx.process (in, left, right, 16);
+        float scratch[2] {};
+        for (int i = 0; i < 16; ++i) split.process (in+i, scratch, scratch+1, 1);
+        CHECK (split.w[0] == reverbFx.w[0] && split.modPh[0] == reverbFx.modPh[0] && split.quiet == reverbFx.quiet);
         zeros16();
         double peak = 0.0;
         for (int k = 0; k < 600; ++k)

@@ -13,7 +13,7 @@
 #include <strings.h>
 
 #ifndef FOUNDRY_VERSION
-#define FOUNDRY_VERSION "0.7.0"
+#define FOUNDRY_VERSION "0.7.1"
 #endif
 
 namespace foundry
@@ -507,7 +507,7 @@ inline bool parseParam (const Param& p, const char* text, float& v)
         sign = (at[0] == 'L' || at[0] == 'l') ? -1.0f : 1.0f, at += 2;
     char* end = nullptr;
     double x = std::strtod (at, &end);
-    if (end == at)
+    if (end == at || !std::isfinite (x))
         return false;
     while (*end == ' ')
         ++end;

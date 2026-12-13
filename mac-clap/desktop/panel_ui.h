@@ -69,6 +69,7 @@ public:
     void wheel (float x, float y, float dx, float dy, bool precise, uint32_t mods);
     void rotate (float x, float y, float degrees);
     void mouseExit();
+    void cancelDrag();
     bool key (int k);
 
     double lastRenderMs() const { return lastRenderMs_; }

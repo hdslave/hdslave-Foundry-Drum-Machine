@@ -121,9 +121,10 @@ struct Host
         auto* load = static_cast<const clap_plugin_preset_load*> (p->get_extension (p, CLAP_EXT_PRESET_LOAD));
         CHECK (load && load->from_location (p, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, key));
     }
-    double block (int n = 64, std::initializer_list<clap_event_note> notes = {})
+    double block (int n = 64, std::initializer_list<clap_event_note> notes = {}, const clap_event_header* control = nullptr)
     {
         Inputs input;
+        if (control) input.entries.push_back (control);
         for (const auto& e : notes) input.entries.push_back (&e.header);
         float l[64] {}, r[64] {}, keyL[64] {}, keyR[64] {};
         float* mix[] = {l,r}, *side[] = {keyL,keyR};
@@ -617,6 +618,42 @@ void demo (const clap_plugin_factory* f, const std::string& dir)
     CHECK (writeWav ((dir+"/Foundry-demo.wav").c_str(), h.audio[0], h.audio[1], 44100));
     h.screen->on_close (h.p);
 }
+void pendingEdits (const clap_plugin_factory* f)
+{
+    for (bool useFlush : { false, true })
+        for (unsigned room : { 0u, 1u, 100u })
+        {
+            Host h (f);
+            h.screen->on_open (h.p, 780, 285);
+            CHECK (h.screen->touch (h.p, 0, 489, 213) && h.screen->touch (h.p, 1, 489, 0) && h.screen->touch (h.p, 2, 489, 0));
+            CHECK (h.get (67) == 24);
+            if (room == 1) { h.output.room = 1; h.block(); }
+            h.output.room = room;
+            if (useFlush) h.set (67, -7);
+            else
+            {
+                clap_event_param_value v {};
+                v.header = { sizeof v, 0, 0, CLAP_EVENT_PARAM_VALUE, 0 };
+                v.param_id = 67; v.value = -7;
+                v.note_id = v.port_index = v.channel = v.key = -1;
+                h.block (64, {}, &v.header);
+            }
+            h.output.room = 100;
+            h.block();
+            CHECK (h.get (67) == -7 && h.output.changes.empty() && h.output.open.empty());
+            h.screen->on_close (h.p);
+        }
+    Host h (f);
+    h.screen->on_open (h.p, 780, 285);
+    CHECK (h.screen->selector_push (h.p));
+    auto choke = note (-1, -1, CLAP_EVENT_NOTE_CHOKE, -1);
+    choke.port_index = -1;
+    CHECK (h.block (64, { choke }) == 0 && h.keyPeak == 0);
+    for (int i = 0; i < 64; ++i) CHECK (h.block() == 0 && h.keyPeak == 0);
+    CHECK (h.screen->selector_push (h.p));
+    CHECK (h.block() > .01);
+    h.screen->on_close (h.p);
+}
 } // namespace
 
 int main (int argc, char** argv)
@@ -628,6 +665,7 @@ int main (int argc, char** argv)
     CHECK (entry && entry->init (argv[1]));
     auto* f = static_cast<const clap_plugin_factory*> (entry->get_factory (CLAP_PLUGIN_FACTORY_ID));
     CHECK (f);
+    pendingEdits (f);
     selection (f);
     panel (f, argv[2]);
     performance (f, argv[2]);

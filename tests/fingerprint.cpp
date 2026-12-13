@@ -3,7 +3,7 @@
 // the current sound gives, and `make test` fails if one changes: work meant to keep the sound (a speed-up, a
 // clean-up) must leave them all as they are. A change meant to change the sound updates the file with
 // `make fingerprint-update`.
-//   fingerprint PLUGIN.clap [EXPECTED.txt]
+//   fingerprint PLUGIN.clap [EXPECTED.txt | --audio]
 // Hashes hold for this toolchain and these flags (Melodee's build image, -O3 -mcpu=cortex-a55 -ffp-contract=fast):
 // another compiler may round differently.
 #include <clap/clap.h>
@@ -13,7 +13,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <random>
@@ -29,10 +38,11 @@ const clap_host host { CLAP_VERSION, nullptr, "fingerprint", "", "", "1", [] (co
 struct Event
 {
     uint64_t frame;
-    enum { param, noteOn, choke } kind;
+    enum { param, noteOn, choke, position, midi } kind;
     std::string name; // the parameter's
     double value;     // its value, or the note's key
     double velocity = 0.8;
+    int32_t id = -1;
 };
 
 struct Scenario
@@ -57,7 +67,7 @@ uint64_t fnv (uint64_t h, const void* data, size_t n)
 
 #include "fingerprint_scenarios.h"
 
-uint64_t render (const Scenario& s)
+uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool reset = false)
 {
     const auto* d = factory->get_plugin_descriptor (factory, 0);
     const clap_plugin* plugin = factory->create_plugin (factory, &host, d->id);
@@ -76,13 +86,14 @@ uint64_t render (const Scenario& s)
         if (presets == nullptr || ! presets->from_location (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, s.preset.c_str()))
             std::printf ("no preset %s\n", s.preset.c_str());
     }
-    plugin->activate (plugin, s.rate, 1, 4096);
-    plugin->start_processing (plugin);
+    if (!plugin->activate (plugin, s.rate, 1, 4096) || !plugin->start_processing (plugin)) std::abort();
 
     struct In
     {
         std::vector<clap_event_param_value> params;
         std::vector<clap_event_note> notes;
+        std::vector<clap_event_transport> positions;
+        std::vector<clap_event_midi> messages;
         std::vector<const clap_event_header*> order;
         clap_input_events events { this, [] (const clap_input_events* e) { return (uint32_t) static_cast<const In*> (e->ctx)->order.size(); },
                                    [] (const clap_input_events* e, uint32_t i) { return static_cast<const In*> (e->ctx)->order[i]; } };
@@ -92,8 +103,11 @@ uint64_t render (const Scenario& s)
         clap_event_param_value e {};
         e.header = { sizeof (e), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
         e.param_id = ids.count (name) ? ids[name] : CLAP_INVALID_ID;
-        if (! ids.count (name))
-            std::printf ("no parameter %s\n", name.c_str());
+        if (!ids.count (name))
+        {
+            std::fprintf (stderr, "no parameter %s\n", name.c_str());
+            std::abort();
+        }
         e.note_id = e.port_index = e.channel = e.key = -1;
         e.value = v;
         return e;
@@ -117,16 +131,35 @@ uint64_t render (const Scenario& s)
                 const uint32_t t = (uint32_t) (e.frame - at);
                 if (e.kind == Event::param)
                     in.params.push_back (value (t, e.name, e.value));
+                else if (e.kind == Event::position)
+                {
+                    clap_event_transport pos {};
+                    pos.header = { sizeof pos, t, 0, CLAP_EVENT_TRANSPORT, 0 };
+                    pos.flags = CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING;
+                    pos.song_pos_beats = (clap_beattime) (e.value * CLAP_BEATTIME_FACTOR);
+                    in.positions.push_back (pos);
+                }
+                else if (e.kind == Event::midi)
+                {
+                    clap_event_midi m {};
+                    m.header = { sizeof m, t, 0, CLAP_EVENT_MIDI, 0 };
+                    m.data[0] = (uint8_t) e.id;
+                    m.data[1] = (uint8_t) e.value;
+                    m.data[2] = (uint8_t) e.velocity;
+                    in.messages.push_back (m);
+                }
                 else
                 {
                     clap_event_note note {};
                     note.header = { sizeof (note), t, CLAP_CORE_EVENT_SPACE_ID, (uint16_t) (e.kind == Event::noteOn ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_CHOKE), 0 };
-                    note.note_id = -1, note.port_index = 0, note.channel = 0, note.key = (int16_t) e.value, note.velocity = e.velocity;
+                    note.note_id = e.id, note.port_index = 0, note.channel = 0, note.key = (int16_t) e.value, note.velocity = e.velocity;
                     in.notes.push_back (note);
                 }
             }
         for (auto& p : in.params)
             in.order.push_back (&p.header);
+        for (auto& p : in.positions) in.order.push_back (&p.header);
+        for (auto& p : in.messages) in.order.push_back (&p.header);
         for (auto& p : in.notes)
             in.order.push_back (&p.header);
         std::stable_sort (in.order.begin(), in.order.end(), [] (const clap_event_header* a, const clap_event_header* b) { return a->time < b->time; });
@@ -151,10 +184,21 @@ uint64_t render (const Scenario& s)
         p.audio_outputs_count = 2;
         p.in_events = &in.events;
         p.out_events = &out;
-        plugin->process (plugin, &p);
+        if (!at && reset)
+        {
+            if (plugin->process (plugin, &p) == CLAP_PROCESS_ERROR) std::abort();
+            plugin->reset (plugin);
+        }
+        if (plugin->process (plugin, &p) == CLAP_PROCESS_ERROR) std::abort();
         for (uint32_t i = 0; i < n; ++i) // frame by frame: the hash does not depend on the block size
         {
             const float frame[3] = { left[i], right[i], keyL[i] };
+            if (mix)
+            {
+                for (float v : frame) if (!std::isfinite (v)) std::abort();
+                mix->push_back (left[i]);
+                mix->push_back (right[i]);
+            }
             hash = fnv (hash, frame, sizeof (frame));
         }
     }
@@ -163,6 +207,7 @@ uint64_t render (const Scenario& s)
     plugin->destroy (plugin);
     return hash;
 }
+#include "audio_checks.h"
 } // namespace
 
 int main (int argc, char** argv)
@@ -172,14 +217,35 @@ int main (int argc, char** argv)
         std::printf ("usage: fingerprint PLUGIN.clap [EXPECTED.txt]\n");
         return 2;
     }
+#if defined(_WIN32)
+    HMODULE lib = LoadLibraryA (argv[1]);
+    const auto* entry = lib ? reinterpret_cast<const clap_plugin_entry*> (GetProcAddress (lib, "clap_entry")) : nullptr;
+#else
     void* lib = dlopen (argv[1], RTLD_NOW | RTLD_LOCAL);
     const auto* entry = lib ? static_cast<const clap_plugin_entry*> (dlsym (lib, "clap_entry")) : nullptr;
+#endif
     if (entry == nullptr || ! entry->init (argv[1]))
     {
         std::printf ("cannot load %s\n", argv[1]);
         return 1;
     }
     factory = static_cast<const clap_plugin_factory*> (entry->get_factory (CLAP_PLUGIN_FACTORY_ID));
+    if (argc == 3 && std::strcmp (argv[2], "--audio") == 0)
+    {
+#if defined(__arm__)
+        // Match DriftOS's audio-thread flush-to-zero setting. Without this
+        // the tom's click envelope can stay subnormal for the entire test.
+        unsigned fpscr;
+        asm volatile (".fpu neon\nvmrs %0, fpscr" : "=r"(fpscr));
+        asm volatile ("vmsr fpscr, %0" :: "r"(fpscr | (1u << 24)));
+#endif
+        int failures = audioChecks();
+#if defined(__arm__)
+        asm volatile ("vmsr fpscr, %0" :: "r"(fpscr));
+#endif
+        entry->deinit();
+        return failures ? 1 : 0;
+    }
     std::map<std::string, std::string> expected;
     if (argc > 2)
     {

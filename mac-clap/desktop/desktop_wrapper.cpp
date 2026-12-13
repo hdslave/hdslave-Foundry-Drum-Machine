@@ -15,104 +15,65 @@ extern "C" const clap_plugin_entry_t hdslave_inner_clap_entry;
 namespace hdslave_desktop
 {
 
-// The events the inner plug-in sees: the host's, plus the panel's edits and mapped CCs, in time order (CLAP's rule;
-// the plug-ins cut their blocks at each event). Lives in the DesktopPlugin; process and flush never overlap.
+// The inner plug-in reads the event list synchronously. Prepend panel edits,
+// pass host events through in order, and substitute each learned controller
+// with its value at that exact position. No limit on host event count.
 struct MergedInputEvents
 {
-    static constexpr uint32_t kMaxInjected = 1024;
-    static constexpr uint32_t kMaxTotal = 8192;
-
-    union InjectedEvent
-    {
-        clap_event_header_t header;
-        clap_event_param_value_t param;
-        clap_event_note_t note;
-    };
-
     const clap_input_events_t* hostIn = nullptr;
-    uint32_t hostCount = 0;
-    InjectedEvent injected[kMaxInjected] {};
-    uint32_t injectedCount = 0;
-    const clap_event_header_t* order[kMaxTotal] {};
-    uint32_t orderCount = 0;
-    bool passthrough = false; // too many events to merge: the host's alone
+    uint32_t hostCount = 0, panelCount = 0, noteCount = 0, atZero = 0;
+    clap_event_param_value_t panel[2048] {};
+    clap_event_note_t notes[128] {};
+    const CachedParamInfo* mapping[120] {};
+    bool mapped = false;
+    clap_event_param_value_t converted {};
 
-    void reset (const clap_input_events_t* in)
+    static clap_event_param_value_t value (uint32_t time, clap_id id, double v, uint32_t flags = 0)
     {
-        hostIn = in;
-        hostCount = (in && in->size) ? in->size (in) : 0;
-        injectedCount = 0;
-        orderCount = 0;
-        passthrough = false;
+        return { { sizeof (clap_event_param_value_t), time, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, flags },
+                 id, nullptr, -1, -1, -1, -1, v };
     }
 
-    void addInjected (uint32_t time, clap_id paramId, double value)
+    static const clap_event_midi_t* controller (const clap_event_header_t* h)
     {
-        if (injectedCount >= kMaxInjected) return;
-        auto& ev = injected[injectedCount++].param;
-        ev = {};
-        ev.header.size = sizeof (clap_event_param_value_t);
-        ev.header.time = time;
-        ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-        ev.header.type = CLAP_EVENT_PARAM_VALUE;
-        ev.header.flags = 0;
-        ev.param_id = paramId;
-        ev.cookie = nullptr;
-        ev.note_id = -1;
-        ev.port_index = -1;
-        ev.channel = -1;
-        ev.key = -1;
-        ev.value = value;
+        if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID || h->type != CLAP_EVENT_MIDI
+            || h->size < sizeof (clap_event_midi_t)) return nullptr;
+        const auto* m = reinterpret_cast<const clap_event_midi_t*> (h);
+        // Channel-mode commands (including panic) never participate in MIDI Learn.
+        if (m->port_index || (m->data[0] & 0xf0) != 0xb0 || m->data[1] >= 120 || m->data[2] >= 128) return nullptr;
+        return m;
     }
 
-    void addInjectedNote (uint32_t time, bool on, int16_t key, double velocity)
+    const clap_event_header_t* translate (const clap_event_header_t* h)
     {
-        if (injectedCount >= kMaxInjected) return;
-        auto& ev = injected[injectedCount++].note;
-        ev = {};
-        ev.header.size = sizeof (clap_event_note_t);
-        ev.header.time = time;
-        ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-        ev.header.type = on ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
-        ev.header.flags = CLAP_EVENT_IS_LIVE;
-        ev.note_id = key;
-        ev.port_index = 0;
-        ev.channel = 0;
-        ev.key = key;
-        ev.velocity = velocity;
-    }
-
-    // Merge by time: injected events go just after host events of the same time (a CC lands after its own MIDI
-    // event), and the panel's (time 0) before the block's first host event at time > 0.
-    void finish()
-    {
-        if (injectedCount == 0) { passthrough = true; return; }
-        if (hostCount + injectedCount > kMaxTotal) { passthrough = true; return; }
-        // Injected events arrive in time order already (UI at 0, then CCs as the host's events are scanned).
-        uint32_t h = 0, j = 0;
-        while (h < hostCount || j < injectedCount)
-        {
-            const clap_event_header_t* he = h < hostCount ? hostIn->get (hostIn, h) : nullptr;
-            if (h < hostCount && he == nullptr) { ++h; continue; }
-            if (j < injectedCount && (he == nullptr || injected[j].header.time < he->time))
-                order[orderCount++] = &injected[j++].header;
-            else
-                order[orderCount++] = he, ++h;
-        }
+        const auto* m = controller (h);
+        if (!m || !mapped) return h;
+        const auto* p = mapping[m->data[1]];
+        if (!p) return h;
+        double v = p->minVal + (double (m->data[2]) / 127.0) * p->range();
+        if (p->isStepped()) v = std::clamp (std::round (v), p->minVal, p->maxVal);
+        converted = value (h->time, p->id, v, CLAP_EVENT_DONT_RECORD);
+        return &converted.header;
     }
 
     static uint32_t CLAP_ABI sizeCb (const clap_input_events_t* list)
     {
         const auto* self = static_cast<const MergedInputEvents*> (list->ctx);
-        return self->passthrough ? self->hostCount : self->orderCount;
+        return self->panelCount + self->hostCount + self->noteCount;
     }
 
-    static const clap_event_header_t* CLAP_ABI getCb (const clap_input_events_t* list, uint32_t index)
+    static const clap_event_header_t* CLAP_ABI getCb (const clap_input_events_t* list, uint32_t i)
     {
-        const auto* self = static_cast<const MergedInputEvents*> (list->ctx);
-        if (self->passthrough)
-            return (self->hostIn && index < self->hostCount) ? self->hostIn->get (self->hostIn, index) : nullptr;
-        return index < self->orderCount ? self->order[index] : nullptr;
+        auto& a = *static_cast<MergedInputEvents*> (list->ctx);
+        if (i < a.panelCount) return &a.panel[i].header;
+        i -= a.panelCount;
+        if (i >= a.atZero)
+        {
+            if (i - a.atZero < a.noteCount) return &a.notes[i - a.atZero].header;
+            i -= a.noteCount;
+        }
+        if (i >= a.hostCount) return nullptr;
+        return a.translate (a.hostIn->get (a.hostIn, i));
     }
 
     clap_input_events_t asClapList() { return clap_input_events_t { this, sizeCb, getCb }; }
@@ -393,9 +354,9 @@ struct SafeOutputEvents
         return ok;
     }
 
-    bool pushParamValue (uint32_t time, clap_id id, double value)
+    bool pushParamValue (uint32_t time, clap_id id, double value, uint32_t flags = 0)
     {
-        if (!dp || !hostOut || !hostOut->try_push) return false;
+        if (!dp) return false;
         const int idx = dp->findParamIndex (id);
         if (idx < 0) return false;
         const auto& p = dp->params[size_t (idx)];
@@ -403,35 +364,34 @@ struct SafeOutputEvents
         value = std::clamp (value, p.minVal, p.maxVal);
 
         const uint32_t t = clampTime (time);
-        const bool alreadyOpen = (dp->openGestureParamId == id);
-        if (!alreadyOpen)
+        auto& report = dp->reports[size_t (idx)];
+        report = { value, flags, dp->editGeneration.load (std::memory_order_acquire), true };
+        if (dp->openGestureParamId != id)
         {
-            if (dp->openGestureParamId != CLAP_INVALID_ID)
+            if (dp->openGestureParamId != CLAP_INVALID_ID || !pushGesture (t, id, true))
             {
-                // Keep another active UI drag clean: don't interleave a bare background edit mid-gesture.
-                return true;
+                dp->retryReports = true;
+                return false;
             }
-            if (!pushGesture (t, id, true)) return false;
         }
+        auto ev = MergedInputEvents::value (t, id, value, flags);
+        if (!pushRaw (&ev.header))
+        {
+            dp->retryReports = true;
+            return false;
+        }
+        report.pending = false;
+        if (dp->held != id && !pushGesture (t, id, false)) dp->retryReports = true;
+        return true;
+    }
 
-        clap_event_param_value_t ev {};
-        ev.header.size = sizeof (ev);
-        ev.header.time = t;
-        ev.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-        ev.header.type = CLAP_EVENT_PARAM_VALUE;
-        ev.header.flags = 0;
-        ev.param_id = id;
-        ev.cookie = nullptr;
-        ev.note_id = -1;
-        ev.port_index = -1;
-        ev.channel = -1;
-        ev.key = -1;
-        ev.value = value;
-        const bool ok = pushRaw (&ev.header);
-
-        if (!alreadyOpen)
-            pushGesture (t, id, false);
-        return ok;
+    void closeReleased()
+    {
+        const auto id = dp->openGestureParamId;
+        if (id == CLAP_INVALID_ID || dp->held == id) return;
+        const int idx = dp->findParamIndex (id);
+        if ((idx >= 0 && dp->reports[size_t (idx)].pending) || !pushGesture (0, id, false))
+            dp->retryReports = true;
     }
 
     static bool CLAP_ABI tryPushCb (const clap_output_events_t* list, const clap_event_header_t* h)
@@ -464,60 +424,123 @@ struct SafeOutputEvents
 
 void drainUiAndMidiEvents (DesktopPlugin& dp, MergedInputEvents& merged, const clap_input_events_t* in, SafeOutputEvents& out)
 {
-    merged.reset (in);
+    merged.hostIn = in;
+    merged.hostCount = in ? in->size (in) : 0;
+    merged.panelCount = merged.noteCount = merged.atZero = 0;
+    merged.mapped = false;
+    const auto generation = dp.editGeneration.load (std::memory_order_acquire);
+    if (generation & 1) return; // a state or preset is being read
+    if (dp.heldGeneration != generation) dp.held = CLAP_INVALID_ID;
+    bool panic = false;
+    ++dp.batch;
 
-    // 1. The panel's edits: to the inner plug-in, and to the host with their gestures (automation, Last Tweaked).
-    UiParamEvent uev {};
-    while (dp.uiToAudio.pop (uev))
-    {
-        if (uev.kind == UiEventKind::GestureBegin)
-            out.pushGesture (0, uev.paramId, true);
-        else if (uev.kind == UiEventKind::GestureEnd)
-            out.pushGesture (0, uev.paramId, false);
-        else if (uev.kind == UiEventKind::NoteOn)
-            merged.addInjectedNote (0, true, (int16_t) uev.paramId, uev.value);
-        else if (uev.kind == UiEventKind::NoteOff)
-            merged.addInjectedNote (0, false, (int16_t) uev.paramId, uev.value);
-        else
-        {
-            merged.addInjected (0, uev.paramId, uev.value);
-            out.pushParamValue (0, uev.paramId, uev.value);
-        }
-    }
-
-    // 2. MIDI CCs: learn, then mapped CC -> parameter at the CC's own frame.
+    // Snapshot the mapping once for this call. A CC becomes a parameter in
+    // place, so feedback and the instrument cannot disagree on a full block.
     for (uint32_t i = 0; i < merged.hostCount; ++i)
     {
         const auto* h = in->get (in, i);
-        if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID || h->type != CLAP_EVENT_MIDI) continue;
-        const auto* m = reinterpret_cast<const clap_event_midi_t*> (h);
-        if ((m->data[0] & 0xF0u) != 0xB0u) continue;
-
-        const uint8_t cc = m->data[1] & 0x7Fu;
-        const uint8_t val = m->data[2] & 0x7Fu;
-        dp.lastMidiCc.store (int (cc), std::memory_order_relaxed);
-
-        const uint32_t target = dp.midiLearnTarget.load (std::memory_order_acquire);
-        if (target != CLAP_INVALID_ID && target != DesktopPlugin::kLearnArmedNoParam)
+        if (!h) continue;
+        if (h->time == 0) ++merged.atZero;
+        if (h->space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
+        if (!h->time && h->type == CLAP_EVENT_NOTE_CHOKE && h->size >= sizeof (clap_event_note_t))
         {
-            for (int c = 0; c < 128; ++c)
-                if (dp.ccMap[c].load (std::memory_order_relaxed) == target) dp.ccMap[c].store (CLAP_INVALID_ID, std::memory_order_relaxed);
-            dp.ccMap[cc].store (target, std::memory_order_release);
-            dp.midiLearnTarget.store (CLAP_INVALID_ID, std::memory_order_release);
+            const auto* cut = reinterpret_cast<const clap_event_note_t*> (h);
+            panic |= cut->note_id == -1 && cut->key == -1 && cut->channel == -1
+                && (cut->port_index == 0 || cut->port_index == -1);
         }
-
-        const clap_id mappedId = dp.ccMap[cc].load (std::memory_order_acquire);
-        if (mappedId == CLAP_INVALID_ID) continue;
-        const int idx = dp.findParamIndex (mappedId);
-        if (idx < 0) continue;
-        const auto& p = dp.params[size_t (idx)];
-        double v = p.minVal + (double (val) / 127.0) * p.range();
-        if (p.isStepped()) v = std::clamp (std::round (v), p.minVal, p.maxVal);
-        merged.addInjected (h->time, mappedId, v);
-        out.pushParamValue (h->time, mappedId, v);
+        if (h->type == CLAP_EVENT_PARAM_VALUE && h->size >= sizeof (clap_event_param_value_t))
+        {
+            const auto id = reinterpret_cast<const clap_event_param_value_t*> (h)->param_id;
+            const int idx = dp.findParamIndex (id);
+            if (idx >= 0) dp.hostWrites[size_t (idx)] = dp.batch;
+            continue;
+        }
+        const auto* m = merged.controller (h);
+        if (!m) continue;
+        const int cc = m->data[1];
+        dp.lastMidiCc.store (cc, std::memory_order_relaxed);
+        if (merged.mapped)
+        {
+            if (merged.mapping[cc]) dp.hostWrites[merged.mapping[cc]->index] = dp.batch;
+            continue;
+        }
+        uint32_t target = dp.midiLearnTarget.load (std::memory_order_acquire);
+        if (target != CLAP_INVALID_ID && target != DesktopPlugin::kLearnArmedNoParam
+            && dp.midiLearnTarget.compare_exchange_strong (target, CLAP_INVALID_ID))
+        {
+            for (auto& slot : dp.ccMap)
+            {
+                auto expected = target;
+                slot.compare_exchange_strong (expected, CLAP_INVALID_ID);
+            }
+            dp.ccMap[cc].store (target, std::memory_order_release);
+            dp.pendingStateDirty.store (true, std::memory_order_release);
+            if (dp.realHost->request_callback) dp.realHost->request_callback (dp.realHost);
+        }
+        for (int c = 0; c < 120; ++c)
+        {
+            const auto id = dp.ccMap[c].load (std::memory_order_acquire);
+            const int idx = id == CLAP_INVALID_ID ? -1 : dp.findParamIndex (id);
+            merged.mapping[c] = idx >= 0 ? &dp.params[size_t (idx)] : nullptr;
+        }
+        merged.mapped = true;
+        if (merged.mapping[cc]) dp.hostWrites[merged.mapping[cc]->index] = dp.batch;
     }
 
-    merged.finish();
+    auto superseded = [&] (clap_id id) {
+        const int idx = dp.findParamIndex (id);
+        return idx < 0 || dp.hostWrites[size_t (idx)] == dp.batch;
+    };
+    if (dp.retryReports)
+    {
+        dp.retryReports = false;
+        for (size_t i = 0; i < dp.reports.size(); ++i)
+        {
+            auto& r = dp.reports[i];
+            if (!r.pending) continue;
+            const auto id = dp.params[i].id;
+            if (r.generation != generation || superseded (id)) r.pending = false;
+            else out.pushParamValue (0, id, r.value, r.flags);
+        }
+    }
+    out.closeReleased();
+    UiParamEvent e {};
+    for (size_t i = 0; i < 2048 && dp.uiToAudio.pop (e); ++i)
+    {
+        if (e.generation != generation) continue;
+        if (e.kind == UiEventKind::GestureBegin)
+        {
+            dp.held = e.paramId;
+            dp.heldGeneration = generation;
+            out.closeReleased();
+        }
+        else if (e.kind == UiEventKind::GestureEnd)
+        {
+            if (dp.held == e.paramId) dp.held = CLAP_INVALID_ID;
+            out.closeReleased();
+        }
+        else if (!superseded (e.paramId))
+        {
+            merged.panel[merged.panelCount++] = merged.value (0, e.paramId, e.value);
+            out.pushParamValue (0, e.paramId, e.value);
+        }
+    }
+    if (&merged == dp.mergedProcess)
+        for (int i = 0; i < 128 && dp.notesToAudio.pop (e); ++i)
+        {
+            if (panic || e.generation != generation) continue;
+            const uint16_t type = e.kind == UiEventKind::NoteOn ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_OFF;
+            merged.notes[merged.noteCount++] = { { sizeof (clap_event_note_t), 0, 0, type, CLAP_EVENT_IS_LIVE },
+                                                int32_t (e.paramId), 0, 0, int16_t (e.paramId), e.value };
+        }
+    if (merged.mapped)
+        for (uint32_t i = 0; i < merged.hostCount; ++i)
+        {
+            const auto* h = merged.translate (in->get (in, i));
+            if (h == &merged.converted.header)
+                out.pushParamValue (h->time, merged.converted.param_id, merged.converted.value, CLAP_EVENT_DONT_RECORD);
+        }
+    if (dp.retryReports && dp.realHost->request_process) dp.realHost->request_process (dp.realHost);
 }
 
 // Memory stream helpers for CLAP_EXT_STATE envelope -----------------------------------------------------------
@@ -654,42 +677,39 @@ bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* strea
     for (;;)
     {
         int64_t n = stream->read (stream, chunk, sizeof (chunk));
-        if (n < 0) return false;
+        if (n < 0 || size_t (n) > sizeof (chunk) || raw.size() + size_t (n) > 1024 * 1024) return false;
         if (n == 0) break;
         raw.insert (raw.end(), chunk, chunk + size_t (n));
     }
 
-    if (raw.size() >= 12 && std::memcmp (raw.data(), "HDSD", 4) == 0)
+    if (raw.size() < 12) return false;
+    const bool wrapped = std::memcmp (raw.data(), "HDSD", 4) == 0;
+    size_t offset = 0, size = raw.size();
+    uint32_t ccTable[128] {};
+    if (wrapped)
     {
         uint32_t version = 0, innerSize = 0;
         std::memcpy (&version, raw.data() + 4, 4);
         std::memcpy (&innerSize, raw.data() + 8, 4);
-        if (version == 1 && raw.size() >= size_t (12) + innerSize)
-        {
-            MemIStream innerIn { raw.data() + 12, innerSize, 0 };
-            clap_istream_t memIn { &innerIn, MemIStream::readCb };
-            if (!dp.innerState->load (dp.inner, &memIn))
-                return false;
-
-            const size_t ccOffset = size_t (12) + innerSize;
-            if (raw.size() >= ccOffset + 128 * sizeof (uint32_t))
-            {
-                uint32_t ccTable[128];
-                std::memcpy (ccTable, raw.data() + ccOffset, sizeof (ccTable));
-                for (int i = 0; i < 128; ++i)
-                    dp.ccMap[i].store (ccTable[i], std::memory_order_release);
-            }
-            dp.markAllDirty();
-            return true;
-        }
+        offset = 12;
+        size = innerSize;
+        if (version != 1 || raw.size() < offset + size + sizeof (ccTable)) return false;
+        std::memcpy (ccTable, raw.data() + offset + size, sizeof (ccTable));
     }
 
-    // Raw MPC state fallback
-    MemIStream innerIn { raw.data(), raw.size(), 0 };
+    // Validate the entire desktop envelope before touching the live kit.
+    MemIStream innerIn { raw.data() + offset, size, 0 };
     clap_istream_t memIn { &innerIn, MemIStream::readCb };
-    bool ok = dp.innerState->load (dp.inner, &memIn);
+    const auto before = dp.beginLoad();
+    const bool ok = dp.innerState->load (dp.inner, &memIn);
+    if (ok && wrapped)
+        for (int i = 0; i < 128; ++i) dp.ccMap[i].store (ccTable[i], std::memory_order_release);
+    dp.endLoad (before, ok);
     if (ok)
+    {
         dp.markAllDirty();
+        if (dp.hostParams && dp.hostParams->rescan) dp.hostParams->rescan (dp.realHost, CLAP_PARAM_RESCAN_VALUES);
+    }
     return ok;
 }
 
@@ -700,7 +720,9 @@ bool CLAP_ABI wrapPresetLoadFromLocation (const clap_plugin_t* p, uint32_t locat
 {
     auto& dp = of (p);
     if (!dp.innerPresetLoad) return false;
+    const auto before = dp.beginLoad();
     bool ok = dp.innerPresetLoad->from_location (dp.inner, locationKind, location, loadKey);
+    dp.endLoad (before, ok);
     if (ok)
         dp.markAllDirty();
     return ok;
@@ -896,7 +918,7 @@ bool CLAP_ABI wrapInit (const clap_plugin_t* p)
             {
                 CachedParamInfo c;
                 c.id = info.id;
-                c.index = i;
+                c.index = uint32_t (dp.params.size());
                 c.flags = info.flags;
                 c.name = info.name;
                 c.module = info.module;
@@ -907,6 +929,9 @@ bool CLAP_ABI wrapInit (const clap_plugin_t* p)
             }
         }
     }
+    dp.reports.resize (dp.params.size());
+    dp.hostWrites.resize (dp.params.size());
+    dp.deferredEdit.resize (dp.params.size());
     dp.uiValue.assign (dp.params.size(), 0.0);
     dp.uiHoldUntil.assign (dp.params.size(), 0);
     for (size_t i = 0; i < dp.params.size(); ++i)
@@ -988,12 +1013,16 @@ void CLAP_ABI wrapStopProcessing (const clap_plugin_t* p)
 {
     auto& dp = of (p);
     dp.processing.store (false, std::memory_order_release);
+    UiParamEvent discarded {};
+    for (int i = 0; i < 128 && dp.notesToAudio.pop (discarded); ++i) {}
     if (dp.inner) dp.inner->stop_processing (dp.inner);
 }
 
 void CLAP_ABI wrapReset (const clap_plugin_t* p)
 {
     auto& dp = of (p);
+    UiParamEvent discarded {};
+    for (int i = 0; i < 128 && dp.notesToAudio.pop (discarded); ++i) {}
     if (dp.inner) dp.inner->reset (dp.inner);
 }
 
@@ -1280,7 +1309,24 @@ std::string DesktopPlugin::formatParamValue (clap_id id, double value) const
 
 void DesktopPlugin::enqueue (UiEventKind kind, clap_id id, double value)
 {
-    uiToAudio.push ({ kind, id, value });
+    // Reserve the final value and end for both axes of a drag. The UI can
+    // outrun a sleeping host, so intermediate points may need coalescing.
+    const auto generation = editGeneration.load (std::memory_order_relaxed);
+    const auto index = size_t (findParamIndex (id));
+    if (index >= deferredEdit.size()) return;
+    if (kind == UiEventKind::GestureEnd)
+    {
+        if (deferredEdit[index]) uiToAudio.push ({ UiEventKind::Value, id, value, generation });
+        deferredEdit[index] = false;
+        uiToAudio.push ({ kind, id, value, generation });
+    }
+    else if (uiToAudio.room() > 4)
+    {
+        deferredEdit[index] = false;
+        uiToAudio.push ({ kind, id, value, generation });
+    }
+    else if (kind == UiEventKind::Value)
+        deferredEdit[index] = true;
     // When the audio thread is actively running process(), it drains uiToAudio on the very next audio block;
     // avoid spamming request_flush() mid-stream (which can trigger concurrent main-thread flush in some hosts).
     const bool audioTicking = processing.load (std::memory_order_acquire)
@@ -1338,15 +1384,32 @@ void DesktopPlugin::setValueOnce (int index, double value)
     endEdit (index);
 }
 
+uint32_t DesktopPlugin::beginLoad()
+{
+    return editGeneration.fetch_add (1, std::memory_order_acq_rel);
+}
+
+void DesktopPlugin::endLoad (uint32_t before, bool loaded)
+{
+    if (loaded)
+    {
+        if (ui) ui->cancelDrag();
+        std::fill (uiHoldUntil.begin(), uiHoldUntil.end(), 0);
+    }
+    editGeneration.store (loaded ? before + 2 : before, std::memory_order_release);
+}
+
 bool DesktopPlugin::loadPresetByIndex (int idx)
 {
     if (!innerPresetLoad || idx < 0 || idx >= int (presets.size()))
         return false;
     resolveHostExtensions();
+    const auto before = beginLoad();
     inInternalPresetLoad = true;
     const bool ok = innerPresetLoad->from_location (inner, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN,
                                                     nullptr, presets[size_t (idx)].loadKey.c_str());
     inInternalPresetLoad = false;
+    endLoad (before, ok);
     if (ok)
     {
         currentPresetIndex = idx;
@@ -1371,17 +1434,20 @@ int DesktopPlugin::findCcForParam (clap_id id) const
 
 void DesktopPlugin::clearCcForParam (clap_id id)
 {
-    for (int c = 0; c < 128; ++c)
+    bool changed = false;
+    for (auto& slot : ccMap)
     {
-        if (ccMap[c].load (std::memory_order_relaxed) == id)
-            ccMap[c].store (CLAP_INVALID_ID, std::memory_order_release);
+        auto expected = id;
+        changed |= slot.compare_exchange_strong (expected, CLAP_INVALID_ID);
     }
+    if (changed && hostState && hostState->mark_dirty) hostState->mark_dirty (realHost);
 }
 
 void DesktopPlugin::clearAllCc()
 {
-    for (int c = 0; c < 128; ++c)
-        ccMap[c].store (CLAP_INVALID_ID, std::memory_order_release);
+    bool changed = false;
+    for (auto& slot : ccMap) changed |= slot.exchange (CLAP_INVALID_ID) != CLAP_INVALID_ID;
+    if (changed && hostState && hostState->mark_dirty) hostState->mark_dirty (realHost);
 }
 
 int DesktopPlugin::countMappedCc() const
@@ -1419,7 +1485,8 @@ void DesktopPlugin::sendScreenInput (uint32_t kind, int32_t value)
 void DesktopPlugin::sendNote (int midiNote, bool on, double velocity)
 {
     const int clamped = std::clamp (midiNote, 0, 127);
-    uiToAudio.push ({ on ? UiEventKind::NoteOn : UiEventKind::NoteOff, (clap_id) clamped, velocity });
+    notesToAudio.push ({ on ? UiEventKind::NoteOn : UiEventKind::NoteOff, (clap_id) clamped, velocity,
+                         editGeneration.load (std::memory_order_relaxed) });
     if (realHost && realHost->request_process)
         realHost->request_process (realHost);
     screenRequested.store (true, std::memory_order_release);

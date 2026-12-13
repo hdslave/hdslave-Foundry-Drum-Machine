@@ -4,6 +4,8 @@
 
 The SP-16 target shares the CLAP ID, state, presets and sound. Its screen uses sp16plugins. See [Build for SP-16](README.md#build-for-sp-16) and the [touch guide](docs/control-guides/sp16/README.md).
 
+The desktop CLAP targets also compile `src/foundry.cpp` through `mac-clap/CMakeLists.txt`. Keep fixes in that shared engine. The desktop wrapper owns its CC table and panel. Run the desktop host test and audio checks when the shared code changes.
+
 ## Read the workspace guide first
 
 On the author's machine, this repository sits in one folder beside the other hdslave projects. That folder's `../AGENTS.md` and `../Workflow/` hold the shared workflow:

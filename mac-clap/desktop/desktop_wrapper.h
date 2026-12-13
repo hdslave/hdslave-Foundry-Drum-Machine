@@ -37,6 +37,7 @@ struct UiParamEvent
     UiEventKind kind;
     clap_id paramId;
     double value;
+    uint32_t generation;
 };
 
 // Single producer (main thread) / single consumer (process or flush, never both at once) queue.
@@ -44,6 +45,11 @@ template <size_t Capacity>
 class SpscQueue
 {
 public:
+    size_t room() const
+    {
+        const auto w = writeIdx_.load (std::memory_order_relaxed);
+        return (readIdx_.load (std::memory_order_acquire) + Capacity - 1 - w) % Capacity;
+    }
     bool push (const UiParamEvent& item)
     {
         const size_t w = writeIdx_.load (std::memory_order_relaxed);
@@ -149,6 +155,23 @@ struct DesktopPlugin
     std::atomic<int> lastMidiCc { -1 };
 
     SpscQueue<2048> uiToAudio;
+    SpscQueue<128> notesToAudio; // never consumed by params.flush
+    std::atomic<uint32_t> editGeneration { 0 };
+    uint32_t beginLoad();
+    void endLoad (uint32_t before, bool loaded);
+    struct Report
+    {
+        double value = 0;
+        uint32_t flags = 0, generation = 0;
+        bool pending = false;
+    };
+    std::vector<Report> reports;
+    std::vector<uint64_t> hostWrites;
+    uint64_t batch = 0;
+    std::vector<bool> deferredEdit; // main thread only
+    bool retryReports = false;
+    clap_id held = CLAP_INVALID_ID;
+    uint32_t heldGeneration = 0;
 
     // What the panel shows while the user drags: the value it sent, until the plug-in has caught up. Main thread.
     std::vector<double> uiValue;
