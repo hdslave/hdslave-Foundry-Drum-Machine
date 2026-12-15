@@ -198,6 +198,8 @@ void handle (Plugin& p, const clap_event_header* e)
             const auto& info = table().rows[index];
             const float value = clampParam (info, (float) v->value);
             p.values[index].store (value, std::memory_order_relaxed);
+            if (!std::memcmp (&value, &p.applied[index], sizeof value))
+                break; // exact repeat: the engine already runs these bits (clampParam never yields NaN)
             p.blockChanged |= p.applied[index] != value;
             p.applied[index] = value;
             p.engine.set (info.id, value);

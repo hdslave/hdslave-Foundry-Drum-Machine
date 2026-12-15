@@ -450,7 +450,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Version `0.7.1-sp16.8` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Version `0.7.1-sp16.9` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -460,7 +460,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.8.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.9.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
@@ -503,31 +503,35 @@ Version `0.7.1-sp16.8` gives the delay a lean tap reader for its steady awake st
 the line's history is fully valid, both taps read directly instead of testing each against
 the valid reach every sample. Scenes with the delay asleep run the same instructions as before.
 
+Version `0.7.1-sp16.9` gives the shaper a drive-only fast path: a driven voice with bend,
+filter, attack, gate and fade all off runs one lean loop instead of six per-sample tests.
+It also skips engine updates for exact param repeats: the host-side value still publishes,
+but the engine already runs those bits.
+
 With GCC 11, Cortex-A9 QEMU and 64-frame callbacks at 44.1 kHz, retriggering all 16 pads twice
-12 samples apart in Techno 909 peaked at **321,043 guest instructions**, down from 322,269 in
-`0.7.1-sp16.7`. On a longer passage with 64 double retriggers the peak fell from 328,716 to
-327,488. All 3,374 measured callbacks used fewer instructions, saving 1,072–1,228 each.
+12 samples apart in Techno 909 peaked at **319,038 guest instructions**, down from 321,043 in
+`0.7.1-sp16.8`. On a longer passage with 64 double retriggers the peak fell from 327,488 to
+325,519. All 3,374 measured callbacks used fewer instructions, saving 1,500–2,035 each.
 
 The model uses separate warm 32 KiB four-way LRU caches with 32-byte lines. Each pair shows two
 guest stack layouts for block 128. The dense test hits all pads once on that block, after two prior
-strikes. Its peak over 145 measured callbacks fell from 304,088 to 302,864 guest instructions
-(block 128 itself measured 302,786).
+strikes. Its peak over 145 measured callbacks fell from 302,864 to 300,919 guest instructions
+(block 128 itself measured 300,841).
 
-| Block 128 | sp16.7 dense | sp16.8 dense | sp16.7 double | sp16.8 double |
+| Block 128 | sp16.8 dense | sp16.9 dense | sp16.8 double | sp16.9 double |
 | --- | ---: | ---: | ---: | ---: |
-| Guest instructions | 304,010 | 302,786 | 322,269 | 321,043 |
-| Distinct data lines | 752 / 751 | 752 / 751 | 773 / 772 | 773 / 772 |
-| L1 data misses | 407 / 405 | 401 / 399 | 437 / 436 | 446 / 447 |
-| L1 instruction misses | 272 / 272 | 260 / 260 | 537 / 537 | 476 / 476 |
+| Guest instructions | 302,786 | 300,841 | 321,043 | 319,038 |
+| Distinct data lines | 752 / 751 | 747 / 746 | 773 / 772 | 768 / 767 |
+| L1 data misses | 401 / 399 | 370 / 370 | 446 / 447 | 433 / 433 |
+| L1 instruction misses | 260 / 260 | 237 / 237 | 476 / 476 | 421 / 421 |
 
-Across the eight cached scenes, instruction misses fell on six and data misses on three. The
-largest data-miss increases came on the double retrigger (+9 and +11) and offset (+8 and +10)
-scenes, with no new data lines touched and fewer instructions throughout. All 28 workloads used
-fewer guest instructions at peak and at mean, and all scene audio hashes held bit for bit,
-including under the non-flush floating-point path.
-The first simultaneous 16-pad strike peaked at 632,623, down from 633,849. Only the Techno 909
-factory pattern uses the delay: its mean fell by 0.75% with byte-identical stereo audio while
-the other eight kits held their peaks. Timing and listening on a physical SP-16 are pending.
+Across the eight cached scenes, distinct data lines and data misses fell everywhere (up to 8
+fewer lines and 60 fewer misses). Instruction misses fell on six and rose by 3 and 23 on the
+cold and edits scenes. All 28 workloads used fewer guest instructions at peak and at mean,
+and all scene audio hashes held bit for bit, including under the non-flush floating-point path.
+The first simultaneous 16-pad strike peaked at 630,685, down from 632,623. On six-second patterns
+for all nine factory kits, means fell by up to 2.42% with byte-identical stereo audio.
+Timing and listening on a physical SP-16 are pending.
 
 The ARMv7 binaries used for the comparison have these SHA-256 digests.
 
@@ -541,6 +545,7 @@ The ARMv7 binaries used for the comparison have these SHA-256 digests.
 | `0.7.1-sp16.6` | `02e938855002eefd34e521bcfe2a1cb5c1a3196564e1754e849a2d8cd8becde0` |
 | `0.7.1-sp16.7` | `7a2f9c125dbe9ef438a482413b4a1550af3ea2f24c7c8de642be6db1f4742e5a` |
 | `0.7.1-sp16.8` | `16ac5566567132b1a1e782f10201b5ada0a5d6320754ff8e3131bb562f4cafef` |
+| `0.7.1-sp16.9` | `eba3bfb97fc889b5f63769d9bae07133d40b19bc3843b1287396c4fd5debaaef` |
 
 `make sp16-test` includes the normal ARM fingerprints and four checks with DriftOS's rounding
 and flush settings. The first covers nine block lengths with repeated strikes, model changes,
@@ -571,7 +576,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.8.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.9.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.

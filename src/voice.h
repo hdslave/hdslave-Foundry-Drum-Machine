@@ -1745,13 +1745,23 @@ struct Voice
     }
     void chain (float* out, int n, const Shared& sh)
     {
-        if (bendOn && bendMix < 1.0f)
+        // Drive alone is common (a driven kick with nothing else on it):
+        // one lean loop instead of six per-sample tests.
+        if (!bendOn && driveGain > 0.0f && filterMode == 0 && attackInc <= 0.0f && gateLeft < 0 && !fading)
+            shapeDriveOnly (out, n);
+        else if (bendOn && bendMix < 1.0f)
             shape<true> (out, n, sh);
         else if (bendOn || driveGain > 0.0f || filterMode != 0 || attackInc > 0.0f || gateLeft >= 0 || fading)
             shape<false> (out, n, sh); // otherwise nothing in it: the voice as it is
         if (inverse) // Phase: Inverse
             for (int i = 0; i < n; ++i)
                 out[i] = -out[i];
+    }
+    // The drive stage apart, so the generic shaper keeps its shape: same ops.
+    [[gnu::noinline]] void shapeDriveOnly (float* out, int n)
+    {
+        for (int i = 0; i < n; ++i)
+            out[i] = tanhFast (out[i] * driveGain) * driveNorm;
     }
     // `mixing`: Bend Mix under 100 % (its own copy of the loop, so the usual one stays as lean as it was).
     template <bool mixing> void shape (float* out, int n, const Shared& sh)
