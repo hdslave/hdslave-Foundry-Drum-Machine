@@ -1065,10 +1065,59 @@ struct Voice
         else if (tone > 0.0f)
             f[3].setHz (20.0f * exp2Fast (5.32f * tone), 0.9f, sh.rate);
     }
+    // The 909 toms' loop without the waveshape, apart so the generic tom
+    // loop keeps its shape: the same samples in the same order.
+    [[gnu::noinline]] void renderTomVcoPlain (float* out, int n, [[maybe_unused]] bool vectorPhase)
+    {
+        const float base = hz * lfoPitch * invRate;
+        for (int i = 0; i < n; ++i)
+        {
+            float fc = base;
+            if (penv > 1e-5f)
+            {
+                penv *= pcoef;
+                fc = base * (1.0f + bendMul * penv);
+            }
+            float w, w2;
+#ifdef FOUNDRY_NEON
+            if (vectorPhase)
+            {
+                const float32x2_t detune = { 1.0f, ratio };
+                auto p = vmla_n_f32 (vld1_f32 (ph), detune, fc);
+                p = vsub_f32 (p, vcvt_f32_u32 (vcvt_u32_f32 (p)));
+                vst1_f32 (ph, p);
+                const auto waves = phaseSines (p);
+                w = vget_lane_f32 (waves, 0);
+                w2 = vget_lane_f32 (waves, 1);
+            }
+            else
+#endif
+            {
+                ph[0] = wrapPhase (ph[0] + fc);
+                ph[1] = wrapPhase (ph[1] + fc * ratio);
+                w = sin2pi (ph[0]);
+                w2 = sin2pi (ph[1]);
+            }
+            const float y = e[0] * (x[0] * w + x[1] * w2);
+            e[0] *= ec[0];
+            const float nz = noise.next() * e[1];
+            e[1] *= ec[1];
+            lp[0] += (nz - lp[0]) * lpa[0];
+            lp[1] += (lp[0] - lp[1]) * lpa[0];
+            out[i] = y + 2.0f * lp[1];
+        }
+    }
     [[gnu::always_inline]] bool renderTom (float* out, int n, [[maybe_unused]] bool vectorPhase)
     {
         const float base = hz * lfoPitch * invRate;
         const bool vco = model == m909, second = x[1] > 0.0f, shape = x[2] > 0.0f;
+        // ARMv7 only: on the MPC backend the outline fuses differently than
+        // the shared loop, so the other editions keep the shared loop.
+#ifdef FOUNDRY_NEON
+        if (vco && ! shape)
+            renderTomVcoPlain (out, n, vectorPhase);
+        else
+#endif
         for (int i = 0; i < n; ++i)
         {
             float y;
