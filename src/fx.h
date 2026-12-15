@@ -276,6 +276,53 @@ struct Delay
         const float frac = at - (float) i0;
         return b[(size_t) i0] + frac * (b[(size_t) i0 + 1] - b[(size_t) i0]);
     }
+#ifdef FOUNDRY_NEON
+    // Ping-pong delay (mode 1, the default) apart, so the generic loop keeps
+    // its shape: the same echoes in the same order. ARMv7 only, as the
+    // voice outlines.
+    [[gnu::noinline]] void processPingPong (const float* in, float* left, float* right, float* rev, int n, int s)
+    {
+        for (; s < n; ++s)
+        {
+            cur += (target - cur) * 0.0007f;
+            const float delay = cur;
+            // Past the post-wake ramp (`real == size`) both taps are always valid.
+            const bool guarded = real < size;
+            auto tap = [&] (const std::vector<float>& b) -> float {
+                return guarded ? read (b, delay) : readAwake (b, delay);
+            };
+            const float yl = tap (bl), yr = tap (br);
+            lpL += (yl - lpL) * toneA;
+            lpR += (yr - lpR) * toneA;
+            hpL += (lpL - hpL) * hpA;
+            hpR += (lpR - hpR) * hpA;
+            const float fl = lpL - hpL, fr = lpR - hpR;
+            const float x = in[s];
+            bl[(size_t) w] = x + feedback * fr;
+            br[(size_t) w] = feedback * fl;
+            if (w < 2) // the guards keep up
+                bl[(size_t) (size + w)] = bl[(size_t) w], br[(size_t) (size + w)] = br[(size_t) w];
+            w = w + 1 == size ? 0 : w + 1;
+            real = std::min (real + 1, size);
+            left[s] += yl * level;
+            right[s] += yr * level;
+            rev[s] += (yl + yr) * 0.5f * toRev;
+            if (x == 0.0f && std::fabs (yl) + std::fabs (yr) < 1e-7f)
+            {
+                if (++quiet > sleepAfter)
+                {
+                    real = std::min (quiet, size);
+                    // Stop exactly here even if the next hit is in this call.
+                    while (s + 1 < n && in[s + 1] == 0.0f) ++s;
+                    asleep = s + 1 == n;
+                    if (!asleep) quiet = 0, cur = target;
+                }
+            }
+            else
+                quiet = 0, asleep = false;
+        }
+    }
+#endif
     // Adds the echoes of `in` to left and right, and Delay > Reverb's share of them to `rev`.
     void process (const float* in, float* left, float* right, float* rev, int n)
     {
@@ -289,6 +336,11 @@ struct Delay
             asleep = false, quiet = 0;
             cur = target;
         }
+#ifdef FOUNDRY_NEON
+        if (mode == 1)
+            processPingPong (in, left, right, rev, n, s);
+        else
+#endif
         for (; s < n; ++s)
         {
             cur += (target - cur) * 0.0007f;
