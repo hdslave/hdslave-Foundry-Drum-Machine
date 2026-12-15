@@ -267,6 +267,15 @@ struct Delay
         const float c = back - 1 <= real ? b[(size_t) i0 + 1] : 0.0f;
         return a + frac * (c - a);
     }
+    // The same taps once the line is fully awake (`real == size`): both always valid, no per-tap test.
+    float readAwake (const std::vector<float>& b, float delay) const
+    {
+        float at = (float) w - delay;
+        at += at < 0.0f ? (float) size : 0.0f;
+        const int i0 = (int) at;
+        const float frac = at - (float) i0;
+        return b[(size_t) i0] + frac * (b[(size_t) i0 + 1] - b[(size_t) i0]);
+    }
     // Adds the echoes of `in` to left and right, and Delay > Reverb's share of them to `rev`.
     void process (const float* in, float* left, float* right, float* rev, int n)
     {
@@ -290,7 +299,12 @@ struct Delay
                 wow -= wow >= 1.0f ? 1.0f : 0.0f;
                 delay *= 1.0f + 0.003f * sin2pi (wow);
             }
-            const float yl = read (bl, delay), yr = mode == 1 ? read (br, delay) : yl;
+            // Past the post-wake ramp (`real == size`) both taps are always valid.
+            const bool guarded = real < size;
+            auto tap = [&] (const std::vector<float>& b) -> float {
+                return guarded ? read (b, delay) : readAwake (b, delay);
+            };
+            const float yl = tap (bl), yr = mode == 1 ? tap (br) : yl;
             lpL += (yl - lpL) * toneA;
             lpR += (yr - lpR) * toneA;
             hpL += (lpL - hpL) * hpA;
