@@ -866,10 +866,50 @@ struct Voice
             f[2].setHz (120.0f, 1.4f, sh.rate);
         }
     }
+#ifdef FOUNDRY_NEON
+    // The 909 snare apart, so the generic snare loop keeps its shape: the
+    // same samples in the same order. ARMv7 only, as the other outlines.
+    [[gnu::noinline]] void renderSnare909 (float* out, int n)
+    {
+        const float base = hz * lfoPitch * invRate;
+        for (int i = 0; i < n; ++i)
+        {
+            float fc = base;
+            const bool sweeping = penv > 1e-5f;
+            if (sweeping)
+            {
+                penv *= pcoef;
+                fc = base * (1.0f + bendMul * penv);
+            }
+            ph[0] += fc;
+            ph[0] = wrapPhase (ph[0]);
+            const float y1 = e[0] * shapedTriangle (ph[0], x[3], x[4]);
+            e[0] *= ec[0];
+            ph[1] += fc * ratio * (1.0f + 1.5f * x[2] * y1);
+            ph[1] = wrapModulatedPhase (ph[1]);
+            const float y2 = e[3] * shapedTriangle (ph[1], x[3], x[4]);
+            e[3] *= ec[3];
+            const float w = noise.next();
+            lp[1] += (1.0f - lp[1]) * lpa[1];
+            const float low = f[0].lp (w);
+            const float nz = (f[1].hp (low) * e[1] + low * e[2]) * lp[1];
+            e[2] *= ec[2];
+            e[1] *= ec[1];
+            out[i] = x[0] * y1 + x[1] * y2 + nz;
+        }
+    }
+#endif
     [[gnu::always_inline]] bool renderSnare (float* out, int n)
     {
         const float base = hz * lfoPitch * invRate;
         const int m = model;
+#ifdef FOUNDRY_NEON
+        if (m == m909)
+        {
+            renderSnare909 (out, n);
+            return e[0] + e[3] > silent || e[1] > silent;
+        }
+#endif
         for (int i = 0; i < n; ++i)
         {
             float fc = base;
