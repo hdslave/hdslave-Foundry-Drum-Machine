@@ -1821,10 +1821,39 @@ struct Voice
         ec[0] = decayCoef (decay, sh.rate);
         lpa[0] = onePoleCoef (12000.0f, sh.rate);
     }
+#ifdef FOUNDRY_NEON
+    // The 909 maraca apart, so the generic maraca loop keeps its shape: the
+    // same samples in the same order. ARMv7 only, as the other outlines.
+    [[gnu::noinline]] void renderMaraca909 (float* out, int n)
+    {
+        const float step = 1.0f / (float) rampLen;
+        for (int i = 0; i < n; ++i)
+        {
+            const float nz = noise.next();
+            float y = f[0].hp (nz);
+            y = 0.6f * y + 0.5f * f[1].bp (nz);
+            lp[0] += (y - lp[0]) * lpa[0];
+            y = lp[0];
+            float g = e[0];
+            if (count < rampLen)
+                g *= step * (float) ++count;
+            else
+                e[0] *= ec[0];
+            out[i] = y * g;
+        }
+    }
+#endif
     [[gnu::always_inline]] bool renderMaraca (float* out, int n)
     {
         const bool band = model == m909;
         const float step = 1.0f / (float) rampLen;
+#ifdef FOUNDRY_NEON
+        if (model == m909)
+        {
+            renderMaraca909 (out, n);
+            return e[0] > silent;
+        }
+#endif
         for (int i = 0; i < n; ++i)
         {
             const float nz = noise.next();

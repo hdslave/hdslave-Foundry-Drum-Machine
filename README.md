@@ -450,7 +450,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Version `0.7.1-sp16.13` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Version `0.7.1-sp16.14` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -460,7 +460,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.13.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.1-sp16.14.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
@@ -522,30 +522,33 @@ testing the model three times every sample. Other editions keep the shared loop 
 Version `0.7.1-sp16.13` outlines the 909 rim: three-network rims run one lean loop instead of
 testing the model three times every sample. Other editions keep the shared loop bit for bit.
 
+Version `0.7.1-sp16.14` outlines the 909 maraca: ringing-band maracas run one lean loop
+instead of testing the model every sample. Other editions keep the shared loop bit for bit.
+
 With GCC 11, Cortex-A9 QEMU and 64-frame callbacks at 44.1 kHz, retriggering all 16 pads twice
-12 samples apart in Techno 909 peaked at **315,641 guest instructions**, down from 316,187 in
-`0.7.1-sp16.12`. On a longer passage with 64 double retriggers the peak fell from 322,834 to
-322,293. No measured callback used more instructions; rim-less callbacks matched to the
+12 samples apart in Techno 909 peaked at **314,982 guest instructions**, down from 315,641 in
+`0.7.1-sp16.13`. On a longer passage with 64 double retriggers the peak fell from 322,293 to
+321,733. No measured callback used more instructions; maraca-less callbacks matched to the
 instruction.
 
 The model uses separate warm 32 KiB four-way LRU caches with 32-byte lines. Each pair shows two
 guest stack layouts for block 128. The dense test hits all pads once on that block, after two prior
-strikes. Its peak over 145 measured callbacks fell from 297,947 to 297,395 guest instructions
-(block 128 itself measured 297,317).
+strikes. Its peak over 145 measured callbacks fell from 297,395 to 296,727 guest instructions
+(block 128 itself measured 296,649).
 
-| Block 128 | sp16.12 dense | sp16.13 dense | sp16.12 double | sp16.13 double |
+| Block 128 | sp16.13 dense | sp16.14 dense | sp16.13 double | sp16.14 double |
 | --- | ---: | ---: | ---: | ---: |
-| Guest instructions | 297,869 | 297,317 | 316,187 | 315,641 |
-| Distinct data lines | 746 / 745 | 745 / 744 | 767 / 766 | 766 / 765 |
-| L1 data misses | 350 / 350 | 357 / 357 | 412 / 412 | 402 / 401 |
-| L1 instruction misses | 245 / 245 | 269 / 269 | 453 / 453 | 540 / 540 |
+| Guest instructions | 297,317 | 296,649 | 315,641 | 314,982 |
+| Distinct data lines | 745 / 744 | 747 / 746 | 766 / 765 | 768 / 767 |
+| L1 data misses | 357 / 357 | 362 / 361 | 402 / 401 | 398 / 398 |
+| L1 instruction misses | 269 / 269 | 240 / 240 | 540 / 540 | 464 / 464 |
 
-Across the eight cached scenes, distinct data lines fell by one or two everywhere. Data misses
-rose by up to 15 on most scenes with fewer lines touched and fewer instructions throughout;
-instruction misses rose by up to 87 on five scenes and fell on three.
-All 28 peaks and means improve or match, and all scene audio hashes held bit for bit,
-including under the non-flush floating-point path.
-The first simultaneous 16-pad strike peaked at 627,167, down from 627,719. On six-second patterns
+Across the eight cached scenes, distinct data lines rose by two or three (the outline's frame).
+Data misses rose by up to 9 on three scenes and fell by up to 32 on five; instruction misses
+fell by up to 76 on five scenes and rose slightly on three.
+All 28 peaks and means improve or match except two scenes (+1.6 max), and all scene audio
+hashes held bit for bit, including under the non-flush floating-point path.
+The first simultaneous 16-pad strike peaked at 626,499, down from 627,167. On six-second patterns
 for all nine factory kits, means fell slightly with byte-identical stereo audio and unchanged
 peaks. Timing and listening on a physical SP-16 are pending.
 
@@ -566,6 +569,7 @@ The ARMv7 binaries used for the comparison have these SHA-256 digests.
 | `0.7.1-sp16.11` | `a59513df338f1151896b845bb5c49eaa5afca26aa2dbd0da71860ceb67684573` |
 | `0.7.1-sp16.12` | `b7d37731d8e7e528d9b801cf89bdad212dd9c8ff501f38531faa1ca68fc6cbbc` |
 | `0.7.1-sp16.13` | `a890e968250248419cf8d95b42e6d7aeed3b67cc476f8b614df6c560285c0670` |
+| `0.7.1-sp16.14` | `b662817497664e540936c3a8e56fef82d4e22a12b6ef92a0fd378e71a1521059` |
 
 `make sp16-test` includes the normal ARM fingerprints and four checks with DriftOS's rounding
 and flush settings. The first covers nine block lengths with repeated strikes, model changes,
@@ -596,7 +600,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.13.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.1-sp16.14.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.
