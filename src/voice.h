@@ -771,11 +771,40 @@ struct Voice
         e[1] = amp * slot (2) * (model == m808 ? 1.0f : 0.6f);
         e[2] = amp * slot (4) * 0.6f;
     }
+#ifdef FOUNDRY_NEON
+    // The 909 rim apart, so the generic rim loop keeps its shape: the same
+    // samples in the same order. ARMv7 only, as the other outlines.
+    [[gnu::noinline]] void renderRim909 (float* out, int n)
+    {
+        const float base2 = hz * lfoPitch * ratio * invRate;
+        for (int i = 0; i < n; ++i)
+        {
+            const float y0 = res[0].ring();
+            if (x[2] > 0.0f)
+                res[1].tune (base2 * (1.0f + x[2] * y0)); // O1 swings O2
+            float y = x[0] * y0 + x[1] * res[1].ring();
+            y += 0.5f * res[2].ring();
+            const float nz = f[0].bp (noise.next()) * e[1];
+            e[1] *= ec[1];
+            const float click = e[2];
+            e[2] *= ec[2];
+            out[i] = f[1].hp (y + nz + click) * 0.55f;
+        }
+    }
+#endif
     [[gnu::always_inline]] bool renderRim (float* out, int n)
     {
         const float base2 = hz * lfoPitch * ratio * invRate;
         const bool three = model == m909, vca = model == m808;
         const float level = vca ? 1.0f : 0.55f;
+#ifdef FOUNDRY_NEON
+        if (model == m909)
+        {
+            renderRim909 (out, n);
+            return (e[0] > silent && (res[0].size() > silent || res[1].size() > silent || res[2].size() > silent)) ||
+                e[1] > silent || e[2] > silent;
+        }
+#endif
         for (int i = 0; i < n; ++i)
         {
             const float y0 = res[0].ring();
