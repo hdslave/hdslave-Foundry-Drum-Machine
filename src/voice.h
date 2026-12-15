@@ -1334,6 +1334,92 @@ struct Voice
 #endif
     }
 
+#ifdef FOUNDRY_NEON
+    // Duty-specialized rectangles. metalRect50(phase, step) is
+    // metalRect(phase, step, 0.5f) with the taken branch; metalRect808 is
+    // metalRect(phase, step, 0.4798f) with its taken branch. Same ops.
+    [[gnu::always_inline]] static float metalRect50 (float phase, float step)
+    {
+        const float margin = step + 0x1p-21f;
+        if (std::fabs (std::fabs (phase - 0.5f) - 0.25f) < 0.25f - margin)
+            return phase < 0.5f ? 1.0f : -1.0f;
+        return metalEdge (phase, step, 0.5f);
+    }
+    [[gnu::always_inline]] static float metalRect808 (float phase, float step)
+    {
+        constexpr float duty = 0.4798f;
+        const float margin = step + 0x1p-21f;
+        if (std::min (std::min (phase, 1.0f - phase), std::fabs (phase - duty)) > margin)
+            return phase < duty ? 1.0f : -1.0f;
+        return metalEdge (phase, step, duty);
+    }
+    template <bool halfDuty> [[gnu::always_inline]] static float metalRectX (float phase, float step)
+    {
+        if constexpr (halfDuty)
+            return metalRect50 (phase, step);
+        else
+            return metalRect808 (phase, step);
+    }
+
+    // Duty-specialized oscillator bank: metalX<true> is metal() with
+    // duty 0.5 (909/606), metalX<false> with duty 0.4798 (808). Same ops.
+    // Only the 909 loop uses it so far; the 808 half stays uninstantiated.
+    template <bool halfDuty> [[gnu::always_inline]] float metalX (bool vectorPhase)
+    {
+        float sum = 0.0f, o[6];
+        const float xmod = x[0];
+        if (xmod == 0.0f)
+        {
+            for (int k = 0; k < 6; ++k)
+            {
+                o[k] = metalRectX<halfDuty> (ph[k], dt[k]);
+                sum += gain[k] * o[k];
+            }
+            if (vectorPhase)
+            {
+                const auto one = vdupq_n_f32 (1.0f);
+                const auto a = vaddq_f32 (vld1q_f32 (ph), vld1q_f32 (dt));
+                const auto b = vadd_f32 (vld1_f32 (ph + 4), vld1_f32 (dt + 4));
+                const auto one2 = vget_low_f32 (one);
+                const auto wrap4 = vbslq_f32 (vcgeq_f32 (a, one), one, vdupq_n_f32 (0.0f));
+                const auto wrap2 = vbsl_f32 (vcge_f32 (b, one2), one2, vdup_n_f32 (0.0f));
+                vst1q_f32 (ph, vsubq_f32 (a, wrap4));
+                vst1_f32 (ph + 4, vsub_f32 (b, wrap2));
+            }
+            else
+                for (int k = 0; k < 6; ++k)
+                {
+                    ph[k] += dt[k];
+                    ph[k] -= ph[k] >= 1.0f ? 1.0f : 0.0f;
+                }
+            prevOsc = o[5];
+        }
+        else
+        {
+            float prev = prevOsc;
+            for (int k = 0; k < 6; ++k)
+            {
+                const float d = dt[k] * (1.0f + xmod * prev);
+                const float v = metalRectX<halfDuty> (ph[k], d);
+                ph[k] += d;
+                // dt <= 0.3 and XMod <= 0.9. The increment is positive
+                // and below one cycle, so only one wrap is possible.
+                ph[k] -= ph[k] >= 1.0f ? 1.0f : 0.0f;
+                prev = v;
+                o[k] = v;
+                sum += gain[k] * v;
+            }
+            prevOsc = prev;
+        }
+        float m = sum * x[3];
+        if (x[1] > 0.0f)
+            m += x[1] * ((o[0] * o[1] + o[2] * o[3] + o[4] * o[5]) * (1.0f / 3.0f) - m);
+        if (x[2] > 0.0f)
+            m += x[2] * (noise.next() - m);
+        return m;
+    }
+#endif
+
     // The six oscillators and what is added to them, one sample.
     [[gnu::always_inline]] float metal ([[maybe_unused]] bool vectorPhase)
     {
@@ -1427,7 +1513,11 @@ struct Voice
         {
             for (int i = 0; i < n; ++i)
             {
+#ifdef FOUNDRY_NEON
+                const float m = metalX<true> (vectorPhase); // the 909 duty is 0.5
+#else
                 const float m = metal (vectorPhase);
+#endif
                 float s = f[3].hp (f[0].hp (m));
                 if (x[4] > 0.0f)
                     s += x[4] * f[1].bp (m);
