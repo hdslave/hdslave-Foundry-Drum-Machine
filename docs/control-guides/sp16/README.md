@@ -15,7 +15,7 @@ The host supplies the sequence. Use the physical pads, MIDI or the host sequence
 
 ## Live rolls with the touchstrip
 
-Use the physical pads in **SCALE** mode with the mapping above. The touchscreen stays available for selection and editing. Independent rolls on several drums require a DriftOS build with per-pad plug-in REPEAT support. The host supplies the timing.
+Use the physical pads in **SCALE** mode with the mapping above. The touchscreen stays available for selection and editing. Independent rolls on several drums need DriftOS 0.0.6-alpha or newer, which repeats each held plug-in pad on its own. The host supplies the timing.
 
 1. Press **MODE** beside the strip until **REPEAT** lights. In **UTILITY → PADS → TOUCH STRIP**, set **STRIP ACTS ON** and **REPEAT PRIORITY** to **HELD PADS**. Release any XFADER or XY FX assignment that owns the strip.
 2. Hold pad **4** (closed hat). Touch low on the strip and slide up to speed up or down to slow down. You can touch the strip first, too.

@@ -262,7 +262,7 @@ void paramsFlush (const clap_plugin* plugin, const clap_input_events* in, const 
 {
     auto& p = of (plugin);
 #ifdef FOUNDRY_SP16
-    p.edits.send (p.host, in, out);
+    p.edits.send (p.host, in, out, p.values);
 #else
     (void) out;
 #endif
@@ -503,17 +503,25 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
         return false;
     auto& p = of (plugin);
     p.engine.prepare (rate, maxFrames);
+    p.meter.clear();
     p.active = true;
     return true;
 }
 
 void pluginDeactivate (const clap_plugin* plugin) { of (plugin).active = false; }
 bool pluginStart (const clap_plugin*) { return true; }
+#ifdef FOUNDRY_SP16
+// DriftOS stops a quiet plug-in and restarts it for the next tap. A tap made while it
+// decides to stop must still play. Taps older than 500 ms are dropped when taken.
+void pluginStop (const clap_plugin*) {}
+#else
 void pluginStop (const clap_plugin* plugin) { of (plugin).auditions.discard(); }
+#endif
 void pluginReset (const clap_plugin* plugin)
 {
     of (plugin).auditions.discard();
     of (plugin).engine.reset();
+    of (plugin).meter.clear();
 }
 
 // Denormals: flush them to zero for the block (the filters and resonators decay into them), as the FPU had it after.
@@ -593,7 +601,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     }
 
 #ifdef FOUNDRY_SP16
-    p.edits.send (p.host, process->in_events, process->out_events);
+    p.edits.send (p.host, process->in_events, process->out_events, p.values);
 #endif
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
         applyPendingPreset (p);

@@ -502,9 +502,40 @@ int main (int argc, char** argv)
         if (f)
             std::fclose (f);
     }
+    auto all = scenarios();
+#if defined(__arm__)
+    // FOUNDRY_SP16_FPSCR=driftos renders with DriftOS's audio FPSCR (flush-to-zero, round to
+    // nearest), which turns the NEON paths on. `make sp16-neon-parity` compares the hashes with
+    // a build without NEON. Host automation that repeats a value at every frame is added, on a
+    // settled voice, a ducked voice (mix-only controls) and a drive-only voice.
+    const char* fpscrMode = std::getenv ("FOUNDRY_SP16_FPSCR");
+    const bool driftos = fpscrMode && !std::strcmp (fpscrMode, "driftos");
+    unsigned savedFpscr = 0;
+    if (driftos)
+    {
+        asm volatile (".fpu neon\nvmrs %0, fpscr" : "=r"(savedFpscr));
+        asm volatile ("vmsr fpscr, %0" :: "r"((savedFpscr & ~(3u << 22)) | (1u << 24)));
+        for (unsigned block : { 1, 7, 16, 37, 128 })
+        {
+            Scenario r {};
+            r.name = "repeats-" + std::to_string (block);
+            r.rate = 44100.0;
+            r.seconds = 0.6;
+            r.block = block;
+            r.values = { { "BD Level", -3 }, { "CH Pan", 0.3 }, { "CH Duck", 0.6 }, { "SD Drive", 0.7 } };
+            for (uint64_t at = 0; at < 26460; at += 4410)
+                for (int voice : { 0, 2, 7 }) // BD, SD, CH
+                    r.events.push_back ({ at, Event::noteOn, "", (double) padKey (voice), 1.0 });
+            for (uint64_t at = 1; at < 26460; ++at)
+                for (const auto& v : r.values)
+                    r.events.push_back ({ at, Event::param, v.first, v.second });
+            all.push_back (r);
+        }
+    }
+#endif
     int changed = 0, count = 0;
     std::string blockHash;
-    for (const auto& s : scenarios())
+    for (const auto& s : all)
     {
         char hash[32];
         std::snprintf (hash, sizeof (hash), "%016llx", (unsigned long long) render (s));
@@ -527,6 +558,10 @@ int main (int argc, char** argv)
             ++changed;
         }
     }
+#if defined(__arm__)
+    if (driftos)
+        asm volatile ("vmsr fpscr, %0" :: "r"(savedFpscr));
+#endif
     entry->deinit();
     if (argc > 2)
         std::fprintf (stderr, "fingerprint: %d scenarios, %d changed\n", count, changed);

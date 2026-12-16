@@ -37,6 +37,12 @@ struct HitMeter
         latestMs.store (ms, std::memory_order_relaxed);
         end.store (n + 1, std::memory_order_release);
     }
+    // Activation and reset restart the engine's clock. Older stamps would then read as
+    // new hits. Only the audio thread or an inactive plug-in calls this.
+    void clear()
+    {
+        for (auto& hit : hits) hit.store (0, std::memory_order_relaxed);
+    }
 };
 
 // Multiple taps between two audio callbacks retain their order and their original pad.

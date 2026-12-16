@@ -204,7 +204,11 @@ struct Edits
         }
         return true;
     }
-    void send (const clap_host* host, const clap_input_events* in, const clap_output_events* out)
+    // 'values' holds what the engine plays. A host write applied after this queue was
+    // read (an encoder or a step lock on the knob being dragged) replaces the screen's
+    // value there, and the stale edit must not reach the host afterwards.
+    void send (const clap_host* host, const clap_input_events* in, const clap_output_events* out,
+               const std::atomic<float>* values)
     {
         const unsigned end = written.load (std::memory_order_acquire);
         unsigned r = read.load (std::memory_order_relaxed);
@@ -235,7 +239,9 @@ struct Edits
             if (e.type == CLAP_EVENT_PARAM_VALUE)
             {
                 // A preset or state supersedes outstanding values, but not the gesture brackets.
-                if (!e.cancelled && e.generation == generation.load (std::memory_order_acquire))
+                // So does any later write to the parameter: only the current value is reported.
+                if (!e.cancelled && e.generation == generation.load (std::memory_order_acquire)
+                    && e.value == values[paramIndex (e.id)].load (std::memory_order_relaxed))
                 {
                     clap_event_param_value event {};
                     event.header = { sizeof event, 0, CLAP_CORE_EVENT_SPACE_ID, e.type, CLAP_EVENT_IS_LIVE };

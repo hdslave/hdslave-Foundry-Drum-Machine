@@ -327,6 +327,15 @@ using f4 = float __attribute__ ((vector_size (16)));
     // Round the product on its own, as in the scalar blep.
 #if defined(__i386__) || defined(__x86_64__) || defined(_M_X64)
     __asm__ ("" : "+x"(aa));
+#elif defined(__arm__) && !defined(__ARM_NEON)
+    // Only the unit build without NEON, the reference for `make sp16-neon-parity`, has no
+    // register for four lanes: hold each one on its own.
+    for (int i = 0; i < 4; ++i)
+    {
+        float lane = aa[i];
+        asm ("" : "+t"(lane));
+        aa[i] = lane;
+    }
 #else
     asm ("" : "+w"(aa));
 #endif

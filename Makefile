@@ -78,13 +78,13 @@ clean:
 # SP-16. Bake the art with the build machine's compiler, then cross-compile the plug-in.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.1-sp16.14"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.1-sp16.15"' -Ithird_party/sp16plugins
 SP16_FONTS := assets/fonts/BarlowCondensed-BoldItalic.ttf assets/fonts/Barlow-SemiBold.ttf
 SP16_HEADERS := $(HEADERS) $(OUT)/sp16-art.h $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
 SP16_TEST_FLAGS := -std=c++17 -O2 $(WARN) -Wno-psabi -Ithird_party/clap/include -Ithird_party/sp16plugins
 
-.PHONY: sp16 sp16-preview sp16-test
+.PHONY: sp16 sp16-preview sp16-test sp16-neon-parity
 sp16: $(OUT)/Foundry-sp16.clap
 sp16-preview: $(OUT)/preview/data/driftos/Plugins/Foundry.clap
 
@@ -106,9 +106,22 @@ $(OUT)/sp16-fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h tes
 	@mkdir -p $(OUT)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) $< -static-libstdc++ -static-libgcc -ldl -o $@
 
-$(OUT)/sp16-host: tests/sp16.cpp tests/wav.h src/params.h $(OUT)/screen-art.h $(OUT)/sp16-art.h Makefile
+$(OUT)/sp16-host: tests/sp16.cpp tests/wav.h src/params.h src/sp16.h src/screen.h $(OUT)/screen-art.h $(OUT)/sp16-art.h Makefile
 	@mkdir -p $(OUT)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) -I$(OUT) $< -static-libstdc++ -static-libgcc -ldl -o $@
+
+# The same unit build without NEON runs the plain code shared with the MPC edition.
+$(OUT)/Foundry-sp16-vfp.clap: $(SOURCES) $(SP16_HEADERS) src/exports.map Makefile
+	$(SP16_CXX) $(subst $(OPT),$(subst -mfpu=neon,-mfpu=vfpv3,$(SP16_OPT)),$(CXXFLAGS)) $(SP16_FLAGS) $(SOURCES) $(LDFLAGS) -o $@
+
+# With DriftOS's FPSCR the NEON paths and their caches run. Every fingerprint scenario,
+# and host automation repeating its value at every frame, must sound as without NEON.
+sp16-neon-parity: $(OUT)/Foundry-sp16.clap $(OUT)/Foundry-sp16-vfp.clap $(OUT)/sp16-fingerprint
+	@mkdir -p $(OUT)/sp16
+	FOUNDRY_SP16_FPSCR=driftos $(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16-vfp.clap > $(OUT)/sp16/neon-parity-vfp.txt
+	FOUNDRY_SP16_FPSCR=driftos $(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap > $(OUT)/sp16/neon-parity-neon.txt
+	cmp $(OUT)/sp16/neon-parity-vfp.txt $(OUT)/sp16/neon-parity-neon.txt
+	@echo "SP-16 NEON parity: $$(wc -l < $(OUT)/sp16/neon-parity-neon.txt) renders match the build without NEON"
 
 sp16-test: sp16 $(OUT)/sp16-host $(OUT)/sp16-fingerprint
 	@mkdir -p $(OUT)/sp16

@@ -1,5 +1,6 @@
 // Test the actual .clap with a small host. No link to the plug-in implementation.
 #include "../src/params.h"
+#include "../src/sp16.h"
 #include "wav.h"
 #include "screen-art.h"
 #include "sp16-art.h"
@@ -654,6 +655,70 @@ void pendingEdits (const clap_plugin_factory* f)
     CHECK (h.block() > .01);
     h.screen->on_close (h.p);
 }
+// A host write applied after the edit queue was read (an encoder or a step lock on the
+// knob being dragged) replaces the screen's value. That stale value must never reach the
+// host afterwards, or the host would show one value while the plug-in plays another.
+void staleEdits()
+{
+    static sp16::Edits q;
+    static std::atomic<float> values[paramCount];
+    const clap_id id = voiceId (padVoice[0], V::level);
+    const int i = paramIndex (id);
+    values[i] = 0.5f;
+    CHECK (q.begin (values, id));
+    values[i] = 0.7f;
+    q.push (id, CLAP_EVENT_PARAM_VALUE, 0.7f);
+    values[i] = 0.2f; // handle() stores the host's write
+    Output out;
+    Inputs none;
+    q.send (&host, &none.in, &out.events, values);
+    CHECK (out.changes.empty() && out.open.count (id));
+    values[i] = 0.9f;
+    q.push (id, CLAP_EVENT_PARAM_VALUE, 0.9f);
+    q.push (id, CLAP_EVENT_PARAM_GESTURE_END);
+    q.send (&host, &none.in, &out.events, values);
+    CHECK (out.changes.size() == 1 && out.changes[0] == id && out.open.empty());
+}
+// A tap made while the host stops a quiet plug-in plays once processing restarts.
+void sleepTap (const clap_plugin_factory* f)
+{
+    Host h (f);
+    h.screen->on_open (h.p, 780, 285);
+    CHECK (h.screen->selector_push (h.p));
+    h.p->stop_processing (h.p);
+    CHECK (h.p->start_processing (h.p));
+    CHECK (h.block() > .01);
+    h.screen->on_close (h.p);
+}
+// A reset restarts the engine's clock. Hits from before it must not show as new ones:
+// the LIVE page after a reset and one hit matches a fresh instance with the same hit.
+void resetHits (const clap_plugin_factory* f)
+{
+    auto live = [] (Host& h) {
+        std::vector<uint32_t> pixels (780*285);
+        sixteen_screen_surface_t s { sizeof s, 2, pixels.data(), 780, 285, 780, 0, 10000 };
+        sixteen_screen_rect_t dirty {};
+        CHECK (h.screen->render (h.p, &s, true, &dirty, 1) == 1);
+        return pixels;
+    };
+    Host a (f), b (f);
+    for (Host* h : { &a, &b })
+    {
+        h->screen->on_open (h->p, 780, 285);
+        h->tap (740, 20);
+    }
+    for (int i = 0; i < 40; ++i)
+        a.block (64, { note (36 + i%16, i) });
+    a.p->reset (a.p);
+    for (Host* h : { &a, &b })
+    {
+        h->block();
+        h->block (64, { note (40, 999) });
+        h->block();
+    }
+    CHECK (live (a) == live (b));
+    for (Host* h : { &a, &b }) h->screen->on_close (h->p);
+}
 } // namespace
 
 int main (int argc, char** argv)
@@ -666,6 +731,10 @@ int main (int argc, char** argv)
     auto* f = static_cast<const clap_plugin_factory*> (entry->get_factory (CLAP_PLUGIN_FACTORY_ID));
     CHECK (f);
     pendingEdits (f);
+    staleEdits();
+    sleepTap (f);
+    resetHits (f);
+    std::puts ("Stale screen edits, a tap at sleep and hits across a reset passed.");
     selection (f);
     panel (f, argv[2]);
     performance (f, argv[2]);
