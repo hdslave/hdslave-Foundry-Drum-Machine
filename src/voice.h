@@ -1508,8 +1508,8 @@ struct Voice
                 const auto a = vaddq_f32 (vld1q_f32 (ph), vld1q_f32 (dt));
                 const auto b = vadd_f32 (vld1_f32 (ph + 4), vld1_f32 (dt + 4));
                 const auto one2 = vget_low_f32 (one);
-                const auto wrap4 = vbslq_f32 (vcgeq_f32 (a, one), one, vdupq_n_f32 (0.0f));
-                const auto wrap2 = vbsl_f32 (vcge_f32 (b, one2), one2, vdup_n_f32 (0.0f));
+                const auto wrap4 = vbslq_f32 (vcgeq_s32 (phaseBits (a), phaseBits (one)), one, vdupq_n_f32 (0.0f));
+                const auto wrap2 = vbsl_f32 (vcge_s32 (phaseBits (b), phaseBits (one2)), one2, vdup_n_f32 (0.0f));
                 vst1q_f32 (ph, vsubq_f32 (a, wrap4));
                 vst1_f32 (ph + 4, vsub_f32 (b, wrap2));
             }
@@ -1569,8 +1569,8 @@ struct Voice
                 const auto a = vaddq_f32 (vld1q_f32 (ph), vld1q_f32 (dt));
                 const auto b = vadd_f32 (vld1_f32 (ph + 4), vld1_f32 (dt + 4));
                 const auto one2 = vget_low_f32 (one);
-                const auto wrap4 = vbslq_f32 (vcgeq_f32 (a, one), one, vdupq_n_f32 (0.0f));
-                const auto wrap2 = vbsl_f32 (vcge_f32 (b, one2), one2, vdup_n_f32 (0.0f));
+                const auto wrap4 = vbslq_f32 (vcgeq_s32 (phaseBits (a), phaseBits (one)), one, vdupq_n_f32 (0.0f));
+                const auto wrap2 = vbsl_f32 (vcge_s32 (phaseBits (b), phaseBits (one2)), one2, vdup_n_f32 (0.0f));
                 vst1q_f32 (ph, vsubq_f32 (a, wrap4));
                 vst1_f32 (ph + 4, vsub_f32 (b, wrap2));
             }

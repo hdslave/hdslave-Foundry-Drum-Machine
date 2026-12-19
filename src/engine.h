@@ -54,6 +54,9 @@ struct Engine
     float appliedM[M::count] {};
     double appliedRate = 0.0, appliedBpm = 0.0;
     bool masterValid = false;
+#ifdef FOUNDRY_NEON
+    bool reverbAudioMode = false, delayAudioMode = false;
+#endif
     Shared sh;
     double rate = 48000.0;
     int64_t now = 0;
@@ -223,6 +226,16 @@ struct Engine
 #ifdef FOUNDRY_NEON
             if (masterValid && !std::memcmp (&m[id], &value, sizeof value))
                 return;
+            // A return fader only scales the wet signal. Reuse the coefficients
+            // if the last setup ran in the same audio mode. Activation, tempo
+            // changes and every other edit still go through the full setup.
+            if (((id == M::revLevel && reverbAudioMode) || (id == M::dlyLevel && delayAudioMode))
+                && masterValid && m[id] != value && neonAudioMode())
+            {
+                (id == M::revLevel ? reverb.level : delay.level) = value;
+                appliedM[id] = m[id] = value;
+                return;
+            }
 #endif
             m[id] = value;
             applyMaster();
@@ -333,7 +346,12 @@ struct Engine
         }
         if (moved (M::revLevel) || moved (M::revTime) || moved (M::revPreDelay) || moved (M::revTone) || moved (M::revLowCut)
             || moved (M::revMod))
+        {
+#ifdef FOUNDRY_NEON
+            reverbAudioMode = neonAudioMode();
+#endif
             reverb.set (revSeconds (m[M::revTime]), m[M::revTone], m[M::revPreDelay], lowCutHz (m[M::revLowCut]), m[M::revMod], m[M::revLevel]);
+        }
         setDelay();
         if (moved (M::comp) || moved (M::compAttack) || moved (M::compRelease) || moved (M::compMix) || moved (M::compKey)
             || moved (M::scSource))
@@ -388,6 +406,9 @@ struct Engine
             && m[M::dlyToRev] == appliedM[M::dlyToRev])
             return;
         const double seconds = dlyTimeBeats[(int) m[M::dlyTime]] * 60.0 / bpm;
+#ifdef FOUNDRY_NEON
+        delayAudioMode = neonAudioMode();
+#endif
         delay.set (seconds, m[M::dlyFeedback], m[M::dlyTone], (int) m[M::dlyMode], m[M::dlyLevel], m[M::dlyToRev]);
         appliedBpm = bpm;
     }

@@ -96,7 +96,7 @@ struct Reverb
         for (int i = 0; i < lines; i += 4)
         {
             auto p = vaddq_f32 (vld1q_f32 (modPh + i), vld1q_f32 (modInc + i));
-            p = vsubq_f32 (p, vbslq_f32 (vcgeq_f32 (p, one), one, vdupq_n_f32 (0.0f)));
+            p = vsubq_f32 (p, vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (one)), one, vdupq_n_f32 (0.0f)));
             vst1q_f32 (modPh + i, p);
             const auto length = vcvtq_f32_s32 (vld1q_s32 (len + i));
             if (modDepth == 0.0f)
@@ -105,8 +105,8 @@ struct Reverb
                 continue;
             }
             // sin2pi on a wrapped phase. Fold the middle half directly.
-            auto x = vbslq_f32 (vcgtq_f32 (p, vdupq_n_f32 (0.25f)), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
-            x = vbslq_f32 (vcgeq_f32 (p, vdupq_n_f32 (0.75f)), vsubq_f32 (p, one), x);
+            auto x = vbslq_f32 (vcgtq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.25f))), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
+            x = vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.75f))), vsubq_f32 (p, one), x);
             const auto t = vmulq_n_f32 (x, 2.0f * pi);
             const auto t2 = vmulq_f32 (t, t);
             auto y = vmlaq_n_f32 (vdupq_n_f32 (sinC5), t2, sinC7);

@@ -133,12 +133,18 @@ inline float wrapPhase (float p)
 }
 
 #ifdef FOUNDRY_NEON
+// GCC 11 expands floating-point vector comparisons into one scalar
+// branch per lane. For finite phases tested against positive thresholds,
+// signed integer order gives the same result, including either zero.
+inline int32x2_t phaseBits (float32x2_t p) { return vreinterpret_s32_f32 (p); }
+inline int32x4_t phaseBits (float32x4_t p) { return vreinterpretq_s32_f32 (p); }
+
 // sin2pi for two wrapped phases. With nearest rounding the middle
 // half folds to 0.5 - p, including above the half-cycle boundary.
 inline float32x2_t phaseSines (float32x2_t p)
 {
-    auto x = vbsl_f32 (vcgt_f32 (p, vdup_n_f32 (0.25f)), vsub_f32 (vdup_n_f32 (0.5f), p), p);
-    x = vbsl_f32 (vcge_f32 (p, vdup_n_f32 (0.75f)), vsub_f32 (p, vdup_n_f32 (1.0f)), x);
+    auto x = vbsl_f32 (vcgt_s32 (phaseBits (p), phaseBits (vdup_n_f32 (0.25f))), vsub_f32 (vdup_n_f32 (0.5f), p), p);
+    x = vbsl_f32 (vcge_s32 (phaseBits (p), phaseBits (vdup_n_f32 (0.75f))), vsub_f32 (p, vdup_n_f32 (1.0f)), x);
     const auto t = vmul_n_f32 (x, 2.0f * pi);
     const auto t2 = vmul_f32 (t, t);
     auto y = vmla_n_f32 (vdup_n_f32 (sinC5), t2, sinC7);
