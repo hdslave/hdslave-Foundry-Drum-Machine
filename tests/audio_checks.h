@@ -191,6 +191,24 @@ int audioChecks()
     check (peak (a, 0) > .1 && peak (a, 661500) < .001, "muted return still decays");
     s.block = 37;
     check (a == run (s), "wet return independent of chunk boundaries");
+    // Retrigger with a changed circuit knob. The new value applies to
+    // the second hit, even when its pitch and decay are cached.
+    for (int model = 0; model < 3; ++model)
+    {
+        s = base;
+        s.values = { { "BD Model", double (model) } };
+        s.events = { note (0, 36), note (4096, 36) };
+        auto stock = run (s);
+        for (const char* knob : { "BD Punch", "BD Snap Time", "BD Asymmetry" })
+        {
+            s.events = { note (0, 36), val (4096, knob, 1), note (4096, 36) };
+            s.block = 128;
+            const auto changed = run (s);
+            s.block = 37;
+            check (std::equal (changed.begin(), changed.begin() + 8192, stock.begin())
+                   && changed != stock && changed == run (s), knob);
+        }
+    }
     std::printf ("Audio checks: %d, failed: %d\n", checks, failures);
     return failures;
 }

@@ -1,5 +1,7 @@
 # hdslave Foundry
 
+**Current release 0.7.2** with SP-16 build 0.7.2-sp16.1. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
+
 > **Work in progress.**
 
 **A 16-voice 808 / 909 / 606 drum machine with TR-1000-style per-voice shaping as a CLAP plug-in for the Akai MPC Sample and SP-16.**
@@ -25,7 +27,7 @@ The chrome face reacts to the drum and velocity of each strike. Every pad shows 
 Touch anywhere on a silver card and drag **up or right** to increase the value, **down or left** to decrease it. The card stays selected until you lift your finger.
 The same gesture works on each **MIX** cell and either **LIVE** readout. Drag the XY pad below the readouts to adjust both controls together.
 For [live rolls](docs/control-guides/sp16/README.md#live-rolls-with-the-touchstrip), use **SCALE** and set the strip to **REPEAT**. DriftOS supplies the grid and rate changes. Independent rolls on multiple pads need DriftOS 0.0.6-alpha or newer.
-The SP-16 build uses the original voice engine, nine kits, 703 parameter IDs and state format.
+The SP-16 build shares the voice engine, twelve kits, 709 parameter IDs and state format with the other editions.
 
 [Install, pad mapping and controls](docs/control-guides/sp16/README.md) · [Build and verify the SP-16 ZIP](#build-for-sp-16)
 
@@ -249,7 +251,7 @@ The TR-1000 names where it has the control; *new* where it does not.
 
 | Type | Controls |
 |---|---|
-| Kick | Attack (808: how far the attack raises the centre; 909: the click's level, its ATTACK; 606: the click network's level), Tone (808: the TONE pot, a low pass over the output; 909 and 606: the click's brightness), Body Depth (808: the sigh's depth; 909: the sweep's depth, its TUNE, 9X P.AMOUNT; 8X BODY DEPTH), Body Decay (808: the glide's time, 1 – 10 ms; 909: the sweep's time, 4 – 34 ms, the machine's TUNE, 9X P.DECAY; 606: the glide and the click's length), Excite (the 8X EXCITE: odd harmonics; on the 909 it overdrives the shaper) |
+| Kick | Attack (808: how far the attack raises the centre; 909: the click's level, its ATTACK; 606: the click network's level), Tone (808: the TONE pot, a low pass over the output; 909 and 606: the click's brightness), Body Depth (808: the sigh's depth; 909: the sweep's depth, its TUNE, 9X P.AMOUNT; 8X BODY DEPTH), Body Decay (808: the glide's time, 1 – 10 ms; 909: the sweep's time, 4 – 34 ms, the machine's TUNE, 9X P.DECAY; 606: the glide and the click's length), Excite (the 8X EXCITE: odd harmonics; on the 909 it overdrives the shaper), [Punch, Snap Time and Asymmetry](#studio-kits) |
 | Snare | Tone (808: the fundamental/harmonic balance; 909: the noise's low pass), Snappy, Snappy Decay, Detune, Osc Mix, Pitch Env, Pitch Decay, Freq Mod |
 | Tom, Conga | Color, Color Tone, Color Decay, Pitch Env, Pitch Decay (*new* on toms), Detune, Osc Mix, Shape, Detail (the 9X tom's: its highs brought out), Attack (*new*: the stick's click), Tone (*new*: a low pass below 0, a high pass above) |
 | Rim | Tone, Body, Noise, Freq Mod, Click (*new*), O1 – O3 Tune and O1 – O3 Decay (the 9X rim's: each network's pitch, an octave either way, and its ring, ×¼ to ×4; 50 % as it is; O3 is the 909 style's third) |
@@ -301,8 +303,8 @@ accent, a little drive and crush.
 
 ## Presets
 
-Nine factory presets, inside the plug-in: Melodee lists them on the plug-in's PRESETS page. A preset sets every
-control.
+Melodee lists all twelve factory kits on the plug-in's PRESETS page. A preset sets every control. Foundry opens with the original **Default** kit.
+**808 Kit**, **909 Kit** and **606 Kit** keep their original sound. Choose a kit marked **Alt** for the alternate tuning.
 
 | Preset | What it is |
 |---|---|
@@ -315,6 +317,35 @@ control.
 | Techno 909 | 909 with the kick keying the ducking, the bus compressor, delay and reverb sends, analog drive |
 | 808 Bass Keys | 808 with the kick as the Keys voice: a bass line on bank B and up |
 | Big Room | 909 with a gated, reverbed snare, swept toms in the reverb, a longer reverb |
+| Studio 808 Alt | A longer kick, higher snare body, tight closed hat and longer open hat |
+| Studio 909 Alt | A faster kick release, bright ringing snare and a lower, closer-spaced tom set |
+| Studio 606 Alt | A softer kick click, snare with more body, less treble and a much longer open hat |
+
+### Alternate kits
+
+Each alternate kit starts with the corresponding original kit. Dry recordings guided the kick,
+snare, hats, cymbal and toms, plus the 808 and 909 claps. The other voices keep their original
+settings. All voices are synthesized.
+
+Both kick pads have three extra controls. **Punch** shifts the balance toward the initial
+strike on the 808 and 606. On the 909 it reduces the hold at the start of the volume envelope.
+**Snap Time** changes the length of the 808 attack boost, the 909 pulse and noise, or the 606
+click without changing the glide time. **Asymmetry** makes the negative half of each cycle
+stronger relative to the positive half. All three default to zero when loading older projects.
+
+A fit to 251 individual hits used median decay times, pitch, energy by band and the kicks'
+first half-cycles. The recordings span multiple hardware settings, so these are three
+specific voicings. Here are example results from single notes at velocity 0.91 through the
+48 kHz MPC build. The decay figure uses the end of the last 5 ms window within 20 dB of the
+loudest window. The snare centroid weights frequency by power over the first 341 ms.
+
+| Measurement | Original kit | Alternate kit | Reference median |
+|---|---:|---:|---:|
+| 808 kick decay | 255 ms | 335 ms | 330 ms |
+| 909 kick decay | 255 ms | 135 ms | 140 ms |
+| 606 snare centroid | 5,061 Hz | 2,799 Hz | 2,845 Hz |
+
+These kits still need listening and timing checks on hardware.
 
 ## The TR-8S's and TR-1000's drum parameters
 
@@ -416,12 +447,12 @@ Delay advances both channels when changing modes. Reverb fades
 internally with its return turned down. The master clipper still permits intersample peaks over 0 dBTP. Allow
 headroom when mixing or converting the output.
 
-The 32 checks in `tests/audio_checks.h` run through the CLAP entry on every target. They include short releases,
+The 41 checks in `tests/audio_checks.h` run through the CLAP entry on every target. They include short releases,
 muted effects, tom retriggers with different block sizes, a dense roll, note IDs, panic, reset and a transport jump. They also exercise filter reversals, Drive near
-zero and decays at 192 and 768 kHz.
+zero and decays at 192 and 768 kHz. Nine checks vary each extra kick control at a retrigger across all three models.
 The stand-alone command is `fingerprint PLUGIN.clap --audio`. Use `audio_test` for the desktop builds.
 
-Of the 94 reference renders on each ARM target, 69 retain their earlier hashes, including all 48 voice/model cases.
+In 0.7.1, of the 94 reference renders on each ARM target, 69 retain their earlier hashes, including all 48 voice/model cases.
 The 25 intentional changes in 0.7.1 are as follows.
 
 - `preset-bent-808`, `chain-0` through `chain-3` and `random-0` through `random-15` include the newly audible processing tails.
@@ -439,8 +470,8 @@ beat's per-block average depends on the run's length, so the duration is part of
 
 | Case | Instructions | Share of one A55 core at 1 instruction a cycle |
 |---|---|---|
-| All sixteen voices on every 1/16 with long decays, every effect, the compressor, analog filter and drive | about 582,000 | 12.1 % |
-| A beat (kick, snare, hats, clap) with reverb, delay and the compressor | about 130,700 | 2.7 % |
+| All sixteen voices on every 1/16 with long decays, every effect, the compressor, analog filter and drive | about 580,600 | 12.1 % |
+| A beat (kick, snare, hats, clap) with reverb, delay and the compressor | about 129,300 | 2.7 % |
 | Stopped | about 1,600 | 0.03 % |
 
 A voice costs nothing once it has died away, and the reverb and delay sleep while they have nothing to play. The
@@ -592,10 +623,10 @@ and flush settings:
    draw, live choke edits and duck ramps, compared against `0.7.1-sp16.5`.
 
 The normal fingerprints run without flush-to-zero, so they never take the NEON paths.
-`make sp16-neon-parity` covers those. It runs all 94 scenarios with DriftOS's settings, plus five
+`make sp16-neon-parity` covers those. It runs all 97 scenarios with DriftOS's settings, plus five
 scenarios in which the host repeats a value at every frame on a settled voice, a ducked voice and a
 drive-only voice. It then compares them with the same unit build compiled without NEON, which runs
-the plain code shared with the MPC edition. All 99 renders must match.
+the plain code shared with the MPC edition. All 102 renders must match.
 
 ### SP-16 artwork and validation
 
@@ -605,9 +636,9 @@ The [SP-16 wordmark](assets/sp16/foundry.svg) is drawn with paths. The build pac
 node -e "require('sharp')('assets/sp16/foundry.svg').flatten({background:'#0c1318'}).removeAlpha().resize(320,40).png().toFile('assets/sp16/foundry.png')"
 ```
 
-The ARM tests check four-way drags across all 170 encoder pages, 96 mixer cells and eight LIVE readouts. They also exercise four XY pairs, interrupted gestures, preset changes and note choking.
+The ARM tests check four-way drags across all 172 encoder pages, 96 mixer cells and eight LIVE readouts. They also exercise four XY pairs, interrupted gestures, preset changes and note choking.
 Rendering tests check panel margins, card colours and incremental redraws at the edges of the XY pad. They write panel captures
-and `Foundry-demo.wav` under `build/sp16/`. The ARMv7-A build has 94 audio hashes in
+and `Foundry-demo.wav` under `build/sp16/`. The ARMv7-A build has 97 audio hashes in
 `tests/fingerprint-sp16.txt`. The MPC has its own reference hashes. See [Audio checks](#audio-checks) for the changes in 0.7.1.
 
 For the independent [conformance checker](https://github.com/hdslave/sp16plugins/tree/main/conformance), mount that SDK at
@@ -665,7 +696,7 @@ The tests load the plug-in through the CLAP API and check:
   placed on the nearest frame; the Tape delay at its longest; the 909 kick's coupling the same at 192 kHz;
 - finite, bounded output at 36 random and extreme settings at 44.1, 48 and 96 kHz.
 
-`tests/fingerprint.cpp` then renders 94 fixed scenarios (each preset, each voice in each model, the shared chain,
+`tests/fingerprint.cpp` then renders 97 fixed scenarios (each preset, each voice in each model, the shared chain,
 the performance controls, the GM map, the pad banks, the LFOs, the effects and side chain, knobs moving, other block sizes and
 rates, stop and a jump, random patches) and hashes every output sample's bits against `tests/fingerprint.txt`: work
 meant to keep the sound, such as a speed-up, must leave every hash as it is. A change meant to change the sound

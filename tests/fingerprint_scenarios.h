@@ -208,5 +208,13 @@ inline std::vector<Scenario> scenarios()
         s.events = beat();
         list.push_back (s);
     }
+    for (const char* key : { "studio-808", "studio-909", "studio-606" })
+    {
+        Scenario s;
+        s.name = std::string ("preset-") + key;
+        s.preset = key;
+        s.events = beat();
+        list.push_back (s);
+    }
     return list;
 }

@@ -13,7 +13,7 @@
 #include <strings.h>
 
 #ifndef FOUNDRY_VERSION
-#define FOUNDRY_VERSION "0.7.1"
+#define FOUNDRY_VERSION "0.7.2"
 #endif
 
 namespace foundry
@@ -64,8 +64,9 @@ struct TypeSpec
     SlotSpec slot[maxSlots];
 };
 inline constexpr TypeSpec typeSpecs[] = {
-    { "Kick", 5, { { "Attack", 0, 1, Unit::percent }, { "Tone", 0, 1, Unit::percent }, { "Body Depth", 0, 1, Unit::percent },
-                   { "Body Decay", 0, 1, Unit::percent }, { "Excite", 0, 1, Unit::percent } } },
+    { "Kick", 8, { { "Attack", 0, 1, Unit::percent }, { "Tone", 0, 1, Unit::percent }, { "Body Depth", 0, 1, Unit::percent },
+                   { "Body Decay", 0, 1, Unit::percent }, { "Excite", 0, 1, Unit::percent },
+                   { "Punch", -1, 1, Unit::bipolar }, { "Snap Time", -1, 1, Unit::bipolar }, { "Asymmetry", -1, 1, Unit::bipolar } } },
     { "Rim", 11, { { "Tone", -1, 1, Unit::bipolar }, { "Body", 0, 1, Unit::percent }, { "Noise", 0, 1, Unit::percent },
                    { "Freq Mod", 0, 1, Unit::percent }, { "Click", 0, 1, Unit::percent }, { "O1 Tune", 0, 1, Unit::percent },
                    { "O2 Tune", 0, 1, Unit::percent }, { "O3 Tune", 0, 1, Unit::percent }, { "O1 Decay", 0, 1, Unit::percent },

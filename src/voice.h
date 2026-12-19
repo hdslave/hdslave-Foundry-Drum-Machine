@@ -612,10 +612,15 @@ struct Voice
     void hitKick (float decay, const Shared& sh)
     {
         const float attack = slot (0), tone = slot (1), depth = slot (2), time = slot (3);
+        // The first few half-cycles can be much louder than the ring. Trim the
+        // balance, transient length and half-wave shape independently of the
+        // tuning glide. At zero all three leave the original circuits intact.
+        const float punch = slot (5), skew = slot (7);
         lp[1] = 0.0f;
         penv = 1.0f;
         if (!sameCircuit)
         {
+            x[6] = exp2Fast (1.5f * slot (6)); // transient time multiplier
             x[0] = slot (4);
             lpa[0] = onePoleCoef (300.0f * exp2Fast (5.0f * tone), sh.rate);
         }
@@ -628,14 +633,17 @@ struct Voice
             e[2] = amp * attack * 0.6f;
             if (sameShape)
                 return;
-            const float tau = decay / 9.23f; // the held envelope (1 + t/tau) e^(-t/tau) falls 60 dB at 9.23 tau
-            ec[0] = std::exp (-sh.invRate / tau), x[5] = sh.invRate / tau;
+            const float tau = decay / 9.23f; // at zero Punch the held envelope (1 + t/tau) e^(-t/tau) falls 60 dB at 9.23 tau
+            ec[0] = std::exp (-sh.invRate / tau);
+            // At full Punch the VCA falls immediately instead of holding.
+            x[5] = (sh.invRate / tau) * (1.0f - punch);
             if (sameCircuit)
                 return;
             bendMul = 11.0f * depth;
             pcoef = std::exp (-sh.invRate / (0.004f + 0.03f * time));
-            ec[1] = decayCoef (0.008f, sh.rate); // the pulse merges with the first half-cycle
-            ec[2] = decayCoef (0.010f, sh.rate);
+            ec[1] = decayCoef (0.008f * x[6], sh.rate); // the pulse merges with the first half-cycle
+            ec[2] = decayCoef (0.010f * x[6], sh.rate);
+            x[4] = 0.7f - 0.3f * skew;
             x[1] = 1.7f + 6.0f * x[0];
             x[2] = 1.0f / tanhFast (x[1]);
             return;
@@ -645,27 +653,28 @@ struct Voice
             res[0].r = decayCoef (decay, sh.rate);
             pcoef = std::exp (-sh.invRate / (0.001f + 0.0086f * time));
         }
-        res[0].strike (0.7f * amp); // leave headroom for the attack
+        // Move energy from the body into the attack or the second network.
+        res[0].strike ((0.7f * (1.0f - 0.4f * punch)) * amp);
         if (model == m808)
         {
             res[1].clear(); // no click network in this model
             bendMul = 7.14f * attack;
             x[3] = 1.5f * depth;
-            e[3] = 1.43f * attack;
+            e[3] = 1.43f * attack * (1.0f + punch);
             if (!sameShape)
-                ec[3] = std::exp (-sh.invRate / 0.003f);
-            x[4] = 0.2f;
+                ec[3] = std::exp (-sh.invRate / (0.003f * x[6]));
+            x[4] = 0.2f * (1.0f + skew);
         }
         else
         {
             bendMul = 4.0f * attack;
             x[3] = 0.5f * depth;
             e[3] = 0.0f, ec[3] = 0.0f;
-            x[4] = 0.05f;
+            x[4] = 0.05f * (1.0f + skew);
             if (!sameShape)
-                res[1].r = decayCoef (0.015f + 0.06f * time, sh.rate);
+                res[1].r = decayCoef ((0.015f + 0.06f * time) * x[6], sh.rate);
             res[1].tune (hz * lfoPitch * 2.15f * invRate);
-            res[1].strike (amp * attack * 1.2f);
+            res[1].strike (amp * attack * (1.2f * (1.0f + punch)));
         }
         lastFc = hz * lfoPitch * (1.0f + bendMul) * invRate;
         res[0].tune (lastFc);
@@ -680,11 +689,11 @@ struct Voice
                 penv *= pcoef;
                 ph[0] += base * (1.0f + bendMul * penv);
                 ph[0] = wrapPhase (ph[0]);
-                const float held = e[0] + e[3]; // (1 + t/tau) e^(-t/tau)
+                const float held = e[0] + e[3]; // (1 + (1 - Punch) t/tau) e^(-t/tau)
                 e[3] = ec[0] * (e[3] + x[5] * e[0]);
                 e[0] *= ec[0];
                 float w = shapedTriangle (ph[0], x[1], x[2]);
-                w *= w < 0.0f ? 1.0f : 0.7f; // the fuller negative half
+                w *= w < 0.0f ? 1.0f : x[4]; // the fuller negative half
                 float y = held * w;
                 lp[1] += (y - lp[1]) * couple; // the output's coupling: the asymmetry's DC out
                 y -= lp[1];

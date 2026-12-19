@@ -30,6 +30,7 @@
 #include <random>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace
@@ -643,6 +644,9 @@ void testState()
     CHECK (j.state->load (j.plugin, &in2));
     CHECK (std::fabs (j.value ("BD Tune") - 5.0) < 1e-6);
     CHECK (j.value ("SD Level") == -2.0); // the rest back to defaults
+    for (const std::string prefix : { "BD ", "B2 " })
+        for (const char* name : { "Punch", "Snap Time", "Asymmetry" })
+            CHECK (j.value (prefix + name) == 0); // absent from older state
 }
 
 void testPresets()
@@ -673,7 +677,7 @@ void testPresets()
         [] (const clap_preset_discovery_metadata_receiver*, const char*) {},
         [] (const clap_preset_discovery_metadata_receiver*, const char*, const char*) {} };
     CHECK (provider && provider->get_metadata (provider, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, &receiver));
-    CHECK (found.presets.size() == 9);
+    CHECK (found.presets.size() == 12);
     if (provider)
         provider->destroy (provider);
 
@@ -687,6 +691,31 @@ void testPresets()
     CHECK (i.loadPreset ("606-mods") && i.value ("SD Model") == 2.0 && i.value ("BD Tune") == -3.0 && std::fabs (i.value ("Accent") - 0.8) < 1e-6);
     CHECK (i.loadPreset ("808-bass") && i.value ("Keys Voice") == 1.0);
     CHECK (i.loadPreset ("default") && i.value ("BD Model") == 0.0 && i.value ("SD Model") == 1.0 && i.value ("Keys Voice") == 0.0);
+    CHECK (i.loadPreset ("studio-808") && i.value ("BD Punch") > 0.5 && i.value ("SD Tune") > 6);
+    CHECK (i.loadPreset ("studio-909") && i.value ("BD Asymmetry") < -0.8 && i.value ("BD Model") == 1.0);
+    CHECK (i.loadPreset ("studio-606") && i.value ("CH Flt Type") == 1 && i.value ("BD Model") == 2.0);
+    CHECK (i.value ("BD Punch") == 0 && i.value ("BD Snap Time") == 0 && i.value ("BD Asymmetry") == 0);
+    // Selecting an alternate must leave no settings behind in the original kit or on reset.
+    auto settings = [&] {
+        std::vector<double> values;
+        for (const auto& param : i.ids)
+            values.push_back (i.value (param.first));
+        return values;
+    };
+    Instance fresh;
+    for (const auto& kit : { "808", "909", "606" })
+    {
+        const std::string original = std::string (kit) + "-kit", alternate = std::string ("studio-") + kit;
+        const std::string label = std::string ("Studio ") + kit + " Alt";
+        CHECK (std::find (found.presets.begin(), found.presets.end(), std::make_pair (label, alternate)) != found.presets.end());
+        CHECK (i.loadPreset (original.c_str()));
+        const auto base = settings();
+        CHECK (i.loadPreset (alternate.c_str()) && settings() != base);
+        CHECK (i.loadPreset (original.c_str()) && settings() == base);
+        CHECK (i.loadPreset (alternate.c_str()) && i.loadPreset ("default"));
+        for (const auto& param : fresh.ids)
+            CHECK (i.value (param.first) == fresh.value (param.first));
+    }
     // Each preset plays: a beat, bounded and not silent.
     for (auto& [name, key] : found.presets)
     {
@@ -2074,7 +2103,7 @@ void testSilence()
 
 void writeDemos (const std::string& folder)
 {
-    for (const char* key : { "default", "808-kit", "909-kit", "606-kit", "606-mods", "bent-808", "techno-909", "808-bass", "big-room" })
+    for (const char* key : { "default", "808-kit", "909-kit", "606-kit", "606-mods", "bent-808", "techno-909", "808-bass", "big-room", "studio-808", "studio-909", "studio-606" })
     {
         Instance i;
         i.loadPreset (key);
