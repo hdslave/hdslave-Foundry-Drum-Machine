@@ -84,7 +84,10 @@ uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool rese
     {
         const auto* presets = static_cast<const clap_plugin_preset_load*> (plugin->get_extension (plugin, CLAP_EXT_PRESET_LOAD));
         if (presets == nullptr || ! presets->from_location (plugin, CLAP_PRESET_DISCOVERY_LOCATION_PLUGIN, nullptr, s.preset.c_str()))
-            std::printf ("no preset %s\n", s.preset.c_str());
+        {
+            std::fprintf (stderr, "no preset %s\n", s.preset.c_str());
+            std::abort();
+        }
     }
     if (!plugin->activate (plugin, s.rate, 1, 4096) || !plugin->start_processing (plugin)) std::abort();
 
@@ -115,47 +118,52 @@ uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool rese
 
     const uint64_t frames = (uint64_t) (s.seconds * s.rate);
     std::vector<float> left (s.block), right (s.block), keyL (s.block), keyR (s.block);
+    // Dense automation can have several events per frame. Walk the timeline
+    // once, preserving source order at a tie and the type order below.
+    std::vector<const Event*> timeline;
+    timeline.reserve (s.events.size());
+    for (const auto& e : s.events) timeline.push_back (&e);
+    std::stable_sort (timeline.begin(), timeline.end(), [] (const Event* a, const Event* b) { return a->frame < b->frame; });
+    auto next = timeline.begin();
     uint64_t hash = 0xcbf29ce484222325ull;
     for (uint64_t at = 0; at < frames; at += s.block)
     {
         const uint32_t n = (uint32_t) std::min<uint64_t> (s.block, frames - at);
         In in;
-        in.params.reserve (s.values.size() + s.events.size());
-        in.notes.reserve (s.events.size());
         if (at == 0)
             for (auto& [name, v] : s.values)
                 in.params.push_back (value (0, name, v));
-        for (const auto& e : s.events)
-            if (e.frame >= at && e.frame < at + n)
+        while (next != timeline.end() && (*next)->frame < at + n)
+        {
+            const Event& e = **next++;
+            const uint32_t t = (uint32_t) (e.frame - at);
+            if (e.kind == Event::param)
+                in.params.push_back (value (t, e.name, e.value));
+            else if (e.kind == Event::position)
             {
-                const uint32_t t = (uint32_t) (e.frame - at);
-                if (e.kind == Event::param)
-                    in.params.push_back (value (t, e.name, e.value));
-                else if (e.kind == Event::position)
-                {
-                    clap_event_transport pos {};
-                    pos.header = { sizeof pos, t, 0, CLAP_EVENT_TRANSPORT, 0 };
-                    pos.flags = CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING;
-                    pos.song_pos_beats = (clap_beattime) (e.value * CLAP_BEATTIME_FACTOR);
-                    in.positions.push_back (pos);
-                }
-                else if (e.kind == Event::midi)
-                {
-                    clap_event_midi m {};
-                    m.header = { sizeof m, t, 0, CLAP_EVENT_MIDI, 0 };
-                    m.data[0] = (uint8_t) e.id;
-                    m.data[1] = (uint8_t) e.value;
-                    m.data[2] = (uint8_t) e.velocity;
-                    in.messages.push_back (m);
-                }
-                else
-                {
-                    clap_event_note note {};
-                    note.header = { sizeof (note), t, CLAP_CORE_EVENT_SPACE_ID, (uint16_t) (e.kind == Event::noteOn ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_CHOKE), 0 };
-                    note.note_id = e.id, note.port_index = 0, note.channel = 0, note.key = (int16_t) e.value, note.velocity = e.velocity;
-                    in.notes.push_back (note);
-                }
+                clap_event_transport pos {};
+                pos.header = { sizeof pos, t, 0, CLAP_EVENT_TRANSPORT, 0 };
+                pos.flags = CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_IS_PLAYING;
+                pos.song_pos_beats = (clap_beattime) (e.value * CLAP_BEATTIME_FACTOR);
+                in.positions.push_back (pos);
             }
+            else if (e.kind == Event::midi)
+            {
+                clap_event_midi m {};
+                m.header = { sizeof m, t, 0, CLAP_EVENT_MIDI, 0 };
+                m.data[0] = (uint8_t) e.id;
+                m.data[1] = (uint8_t) e.value;
+                m.data[2] = (uint8_t) e.velocity;
+                in.messages.push_back (m);
+            }
+            else
+            {
+                clap_event_note note {};
+                note.header = { sizeof (note), t, CLAP_CORE_EVENT_SPACE_ID, (uint16_t) (e.kind == Event::noteOn ? CLAP_EVENT_NOTE_ON : CLAP_EVENT_NOTE_CHOKE), 0 };
+                note.note_id = e.id, note.port_index = 0, note.channel = 0, note.key = (int16_t) e.value, note.velocity = e.velocity;
+                in.notes.push_back (note);
+            }
+        }
         for (auto& p : in.params)
             in.order.push_back (&p.header);
         for (auto& p : in.positions) in.order.push_back (&p.header);
@@ -190,12 +198,19 @@ uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool rese
             plugin->reset (plugin);
         }
         if (plugin->process (plugin, &p) == CLAP_PROCESS_ERROR) std::abort();
+        // The hash stores the mono SC Key once. Both port channels must carry it.
+        if (std::memcmp (keyL.data(), keyR.data(), n * sizeof (float)))
+        {
+            std::fprintf (stderr, "SC Key channels differ in %s at block starting %llu\n",
+                          s.name.c_str(), (unsigned long long) at);
+            std::abort();
+        }
         for (uint32_t i = 0; i < n; ++i) // frame by frame: the hash does not depend on the block size
         {
             const float frame[3] = { left[i], right[i], keyL[i] };
+            for (float v : frame) if (!std::isfinite (v)) std::abort();
             if (mix)
             {
-                for (float v : frame) if (!std::isfinite (v)) std::abort();
                 mix->push_back (left[i]);
                 mix->push_back (right[i]);
             }
@@ -515,6 +530,35 @@ int main (int argc, char** argv)
     {
         asm volatile (".fpu neon\nvmrs %0, fpscr" : "=r"(savedFpscr));
         asm volatile ("vmsr fpscr, %0" :: "r"((savedFpscr & ~(3u << 22)) | (1u << 24)));
+        // Exercise the wrapped phases at high pitch and across model changes,
+        // with both effects running while their levels move independently.
+        Scenario sweep {};
+        sweep.rate = 44100.0;
+        sweep.seconds = 0.45;
+        sweep.preset = "techno-909";
+        sweep.values = { { "OH Choke", 0 }, { "CH Tune", 24 }, { "CH Detune", 1 },
+                         { "CH Reverb", 1 }, { "CH Delay", 1 }, { "Delay Time", 0 },
+                         { "Reverb Pre-Delay", 0 }, { "Reverb Mod", 1 } };
+        for (unsigned i = 0; i < 12; ++i)
+        {
+            const unsigned at = 1331 * i;
+            sweep.events.push_back ({ at, Event::param, "CH Model", double (i % 3) });
+            sweep.events.push_back ({ at, Event::param, "CH XMod", double (i % 2) });
+            sweep.events.push_back ({ at, Event::param, "Reverb Mod", double (i % 2) });
+            for (int voice : { 4, 5, 6, 7, 8, 9, 10 })
+                sweep.events.push_back ({ at, Event::noteOn, "", double (padKey (voice)), 0.9 });
+            for (unsigned j = 0; j < 64; ++j)
+            {
+                sweep.events.push_back ({ at + j, Event::param, "Reverb Level", j / 63.0 });
+                sweep.events.push_back ({ at + j, Event::param, "Delay Level", 1.0 - j / 63.0 });
+            }
+        }
+        for (unsigned block : { 1, 7, 37, 64 })
+        {
+            sweep.name = "phase-" + std::to_string (block);
+            sweep.block = block;
+            all.push_back (sweep);
+        }
         for (unsigned block : { 1, 7, 16, 37, 128 })
         {
             Scenario r {};
