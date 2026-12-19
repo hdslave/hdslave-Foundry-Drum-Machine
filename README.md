@@ -31,7 +31,7 @@ The SP-16 build shares the voice engine, twelve kits, 709 parameter IDs and stat
 
 [Install, pad mapping and controls](docs/control-guides/sp16/README.md) · [Build and verify the SP-16 ZIP](#build-for-sp-16)
 
-**Downloads** · [SP-16 0.7.1-sp16.15](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/sp16-v0.7.1-sp16.15/Foundry-0.7.1-sp16.15-SP-16.zip) · [MPC Sample 0.7.0](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/v0.7.0/hdslave-Foundry-MPC-Sample-v0.7.0.zip)
+**Downloads** · [SP-16 0.7.2-sp16.1](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/sp16-v0.7.2-sp16.1/Foundry-0.7.2-sp16.1-SP-16.zip) · [MPC Sample 0.7.2](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/v0.7.2/hdslave-Foundry-MPC-Sample-v0.7.2.zip)
 
 ## Annotated control guides
 
