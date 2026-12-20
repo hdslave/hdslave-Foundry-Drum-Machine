@@ -460,6 +460,43 @@ int sp16NeonChecks()
         }
     }
     std::printf ("SP-16 scheduling: 7 block sizes, %d changed\n", failures - beforeHits);
+
+    // Reference from 0.7.2-sp16.2. Two full strikes 12 samples apart
+    // after 128 silent blocks. Include the return after the pre-delay.
+    Scenario cold {};
+    cold.rate = 44100;
+    cold.seconds = (193 * 64 + 0.125) / cold.rate;
+    cold.preset = "techno-909";
+    cold.values = { { "OH Choke", 0 } };
+    for (unsigned at : { 8192u, 8204u })
+        for (int key = 36; key < 52; ++key)
+            cold.events.push_back ({ at, Event::noteOn, "", (double) key, 1.0 });
+
+    const int beforeCold = failures;
+    auto checkCold = [&] (const char* name, uint64_t expected) {
+        for (unsigned block : { 1, 7, 37, 64, 128 })
+        {
+            cold.block = block;
+            const uint64_t hash = render (cold, nullptr, block == 37);
+            if (hash != expected)
+            {
+                std::fprintf (stderr, "SP-16 %s: block %u produced %016llx\n", name, block, (unsigned long long) hash);
+                ++failures;
+            }
+        }
+    };
+    checkCold ("cold hit", 0xeb783270154c8d81ull);
+
+    // Change a circuit before its first hit, let the smallest rings wrap
+    // and then shorten the pre-delay while it still holds the attack.
+    cold.values.push_back ({ "Reverb Pre-Delay", 200 });
+    cold.events.push_back ({ 8189, Event::param, "CH Model", 0 });
+    cold.events.push_back ({ 8191, Event::param, "CH Decay", .82 });
+    cold.events.push_back ({ 8257, Event::param, "Reverb Mod", 1 });
+    cold.events.push_back ({ 9893, Event::param, "Reverb Pre-Delay", 38 });
+    cold.events.push_back ({ 9911, Event::param, "Reverb Pre-Delay", 0 });
+    checkCold ("cold edits", 0x4958d4ebd3868fdbull);
+    std::printf ("SP-16 cold hits: 5 block sizes, %d changed\n", failures - beforeCold);
     return failures;
 }
 #endif
