@@ -667,9 +667,8 @@ bool CLAP_ABI wrapStateSave (const clap_plugin_t* p, const clap_ostream_t* strea
     return true;
 }
 
-bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* stream)
+bool loadDesktopState (DesktopPlugin& dp, const clap_istream_t* stream)
 {
-    auto& dp = of (p);
     if (!dp.innerState) return false;
 
     std::vector<uint8_t> raw;
@@ -705,12 +704,26 @@ bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* strea
     if (ok && wrapped)
         for (int i = 0; i < 128; ++i) dp.ccMap[i].store (ccTable[i], std::memory_order_release);
     dp.endLoad (before, ok);
-    if (ok)
-    {
-        dp.markAllDirty();
-        if (dp.hostParams && dp.hostParams->rescan) dp.hostParams->rescan (dp.realHost, CLAP_PARAM_RESCAN_VALUES);
-    }
     return ok;
+}
+
+bool CLAP_ABI wrapStateLoad (const clap_plugin_t* p, const clap_istream_t* stream)
+{
+    auto& dp = of (p);
+    // A successful host load supersedes pending panel edits. Take the flag
+    // before reading so a MIDI learn edit arriving during the load survives.
+    const bool wasDirty = dp.pendingStateDirty.exchange (false, std::memory_order_acq_rel);
+    if (!loadDesktopState (dp, stream))
+    {
+        if (wasDirty) dp.pendingStateDirty.store (true, std::memory_order_release);
+        return false;
+    }
+
+    dp.markAllDirty();
+    // Coalesce with any preset rescan already waiting for the main thread.
+    dp.pendingRescanFlags.fetch_or (CLAP_PARAM_RESCAN_VALUES, std::memory_order_acq_rel);
+    scheduleMainThreadFlush (&dp);
+    return true;
 }
 
 const clap_plugin_state_t kWrapStateExt { wrapStateSave, wrapStateLoad };
