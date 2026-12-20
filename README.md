@@ -483,7 +483,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Build `0.7.2-sp16.2` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Build `0.7.2-sp16.3` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -493,7 +493,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-neon-parity sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.2-sp16.2-SP-16.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.2-sp16.3-SP-16.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
@@ -653,7 +653,58 @@ capacity alone is zero fills.
 These counts cover the plug-in's processing call. Timing and listening on a physical SP-16
 remain open.
 
-The ARMv7 binaries used for the comparison have these SHA-256 digests.
+#### First strikes in 0.7.2-sp16.3
+
+The ARMv7 build prepares the kit's circuit coefficients and level gains at activation.
+It uses a temporary voice so the first pad still starts with the same oscillator phases,
+noise and envelope state. Edits invalidate the affected values. After a clear, the reverb
+writes its pre-delay and advances its clocks without reading the empty feedback network.
+It resumes full processing before a tap can reach the first input.
+
+These are Cortex-A9 QEMU guest instructions at 44.1 kHz, 64 frames, in DriftOS audio
+mode. The Techno 909 kit has OH Choke off. After 128 silent blocks, the first strike
+lands on frame 8,192. The double strike repeats all 16 pads 12 samples later, in the
+same block. The next block contains no new notes.
+
+| Strike | Build | First block | Next block | Sum |
+| --- | --- | ---: | ---: | ---: |
+| Four pads | sp16.2 | 222,726 | 116,418 | 339,144 |
+| Four pads | sp16.3 | 91,193 | 80,710 | 171,903 |
+| All 16 pads | sp16.2 | 598,715 | 256,000 | 854,715 |
+| All 16 pads | sp16.3 | 241,067 | 220,292 | 461,359 |
+| All 16 twice | sp16.2 | 616,939 | 256,130 | 873,069 |
+| All 16 twice | sp16.3 | 259,111 | 220,422 | 479,533 |
+
+The first two blocks of the double strike used **45.1% fewer guest instructions**.
+The most expensive adjacent pair in that scene now starts at block 139 and totals
+504,483. Every one of the 57,638 measured calls in the 49 scenes took fewer instructions
+than its counterpart in sp16.2. All mix and side-chain hashes matched. The highest
+remaining pair was 620,330 with simultaneous decay edits and a full strike.
+The 64-strike passage peaked at 289,477 per call, down from 293,867. Both the 99th
+and 99.9th percentiles fell in the passage and in each of the 12 kit patterns.
+
+The same L1 model gives the following counts on the short and long stack layouts.
+The second block of the cold double strike incurs 50 more instruction misses. The two
+blocks together fall from 1,681 to 1,220 instruction misses.
+
+| Block | Build | Instructions | Distinct data lines | L1 data misses | L1 instruction misses |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Cold double, 128 | sp16.2 | 616,939 | 955 / 957 | 930 / 932 | 1,619 |
+| Cold double, 128 | sp16.3 | 259,111 | 720 / 722 | 662 / 662 | 1,108 |
+| Cold double, 129 | sp16.2 | 256,130 | 579 / 579 | 149 / 148 | 62 |
+| Cold double, 129 | sp16.3 | 220,422 | 459 / 459 | 56 / 56 | 112 |
+| Active 16 pads, 128 | sp16.2 | 268,794 | 769 / 770 | 374 / 375 | 231 |
+| Active 16 pads, 128 | sp16.3 | 264,615 | 753 / 754 | 373 / 374 | 238 |
+| Active double, 128 | sp16.2 | 287,130 | 790 / 791 | 415 / 416 | 440 |
+| Active double, 128 | sp16.3 | 282,736 | 774 / 775 | 401 / 402 | 359 |
+
+The callback counts exclude activation. A separate run with flush-to-zero off at
+activation and on for audio measured the tradeoff. Activation rose from 813,316 to
+1,155,890 guest instructions. A reset immediately before the double strike rose
+from 296,189 to 298,687. Even after that reset the first two audio blocks fell
+from 873,106 to 543,762. Physical SP-16 timing and listening remain open.
+
+The ARMv7 binaries used for the comparisons have these SHA-256 digests.
 
 | Build | SHA-256 |
 | --- | --- |
@@ -674,8 +725,9 @@ The ARMv7 binaries used for the comparison have these SHA-256 digests.
 | `0.7.1-sp16.15` | `5391f1ffbc52629de486c8b09cdf345246b61eafa3fb0d4230279194da896f14` |
 | `0.7.2-sp16.1` | `9da0bec4b6878142f52877348c1f0b57f0a83b0cf515b319ed2694441195059d` |
 | `0.7.2-sp16.2` | `cafca4b64326ffcbd42613a7cac573d08930daf186147e8faadac3978e154097` |
+| `0.7.2-sp16.3` | `7737b17818b07eef213eb919853887e39477392849bf15ae656508b73498ddc9` |
 
-`make sp16-test` checks all 97 normal ARM renders and runs five targeted checks with
+`make sp16-test` checks all 97 normal ARM renders and runs six targeted checks with
 DriftOS's rounding and flush settings.
 
 1. Nine block lengths with repeated strikes, model changes, modulation and automation.
@@ -685,6 +737,8 @@ DriftOS's rounding and flush settings.
    compared against `0.7.1-sp16.4`.
 5. At seven block sizes, leaving and re-entering the plain hit path, with a stopped probability
    draw, live choke edits and duck ramps, compared against `0.7.1-sp16.5`.
+6. Cold double strikes with and without live edits to a voice and the reverb,
+   compared against `0.7.2-sp16.2` at 1, 7, 37, 64 and 128 frames. The 37-frame case includes a reset.
 
 The normal ARM tests run without flush-to-zero, so they exercise the scalar path.
 `make sp16-test` also runs `make sp16-driftos-check`. It compares the complete mix and
@@ -719,7 +773,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.2-sp16.2-SP-16.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.2-sp16.3-SP-16.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.
