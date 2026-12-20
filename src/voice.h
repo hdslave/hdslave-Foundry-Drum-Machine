@@ -1453,7 +1453,7 @@ struct Voice
             if (std::fabs (std::fabs (phase - 0.5f) - 0.25f) < 0.25f - margin)
                 return phase < 0.5f ? 1.0f : -1.0f;
         }
-        else if (std::min (std::min (phase, 1.0f - phase), std::fabs (phase - duty)) > margin)
+        else if (std::fabs (phase - duty) > margin && std::min (phase, 1.0f - phase) > margin)
             return phase < duty ? 1.0f : -1.0f;
         return metalEdge (phase, step, duty);
 #else
