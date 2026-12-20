@@ -26,7 +26,7 @@ struct Reverb
     int quiet = 0, sleepAfter = 1;
     bool asleep = true;
 #ifdef FOUNDRY_NEON
-    bool vectorMod = false;
+    bool vectorMod = false, empty = true;
 #endif
     float rate = 48000.0f;
 
@@ -73,6 +73,9 @@ struct Reverb
             std::fill (a.begin(), a.end(), 0.0f);
         std::fill (pre.begin(), pre.end(), 0.0f);
         lowState = 0.0f;
+#ifdef FOUNDRY_NEON
+        empty = true;
+#endif
         asleep = true;
         quiet = 0;
     }
@@ -89,19 +92,65 @@ struct Reverb
     }
 
 #ifdef FOUNDRY_NEON
-    void modulation (float* offset)
+    static float32x4_t advance (float32x4_t p, float32x4_t step)
+    {
+        const auto one = vdupq_n_f32 (1.0f);
+        p = vaddq_f32 (p, step);
+        return vsubq_f32 (p, vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (one)), one, vdupq_n_f32 (0.0f)));
+    }
+
+    // After a clear, the pre-delay reads only zeros until its first input
+    // reaches the tap. Keep all clocks running, including the exact sequence
+    // of rounded phase increments. No feedback line has received audio yet.
+    [[gnu::noinline]] void fillPreDelay (const float* in, float* left, float* right, int n)
+    {
+        auto a = vld1q_f32 (modPh), b = vld1q_f32 (modPh + 4);
+        const auto da = vld1q_f32 (modInc), db = vld1q_f32 (modInc + 4);
+        for (int i = 0; i < n; ++i)
+        {
+            pre[preW++] = in[i];
+            quiet = in[i] == 0.0f ? quiet + 1 : 0;
+            left[i] += 0.0f;
+            right[i] += 0.0f;
+            a = advance (a, da);
+            b = advance (b, db);
+        }
+        vst1q_f32 (modPh, a);
+        vst1q_f32 (modPh + 4, b);
+        // A mixer span is at most 16 frames, shorter than the smallest ring.
+        for (int i = 0; i < lines; ++i)
+        {
+            w[i] += n;
+            if (w[i] >= size[i]) w[i] -= size[i];
+        }
+        for (int i = 0; i < 2; ++i)
+        {
+            apW[i] += n;
+            if (apW[i] >= apSize[i]) apW[i] -= apSize[i];
+        }
+    }
+
+    [[gnu::noinline]] void modulation (float* position)
     {
         static_assert (lines % 4 == 0, "The NEON path processes four delay lines at a time");
         const auto one = vdupq_n_f32 (1.0f);
         for (int i = 0; i < lines; i += 4)
         {
-            auto p = vaddq_f32 (vld1q_f32 (modPh + i), vld1q_f32 (modInc + i));
-            p = vsubq_f32 (p, vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (one)), one, vdupq_n_f32 (0.0f)));
+            const auto p = advance (vld1q_f32 (modPh + i), vld1q_f32 (modInc + i));
             vst1q_f32 (modPh + i, p);
             const auto length = vcvtq_f32_s32 (vld1q_s32 (len + i));
+            const auto head = vcvtq_f32_s32 (vld1q_s32 (w + i));
+            auto wrap = [&] (float32x4_t offset) {
+                const auto at = vsubq_f32 (head, offset);
+                // Finite head and offset. Under nearest rounding an exact
+                // cancellation gives +0, so the sign bit is the wrap test.
+                const auto neg = vcltq_s32 (phaseBits (at), vdupq_n_s32 (0));
+                const auto back = vandq_s32 (vld1q_s32 (size + i), vreinterpretq_s32_u32 (neg));
+                vst1q_f32 (position + i, vaddq_f32 (at, vcvtq_f32_s32 (back)));
+            };
             if (modDepth == 0.0f)
             {
-                vst1q_f32 (offset + i, length);
+                wrap (length);
                 continue;
             }
             // sin2pi on a wrapped phase. Fold the middle half directly.
@@ -113,7 +162,7 @@ struct Reverb
             y = vmlaq_f32 (vdupq_n_f32 (sinC3), t2, y);
             y = vmlaq_f32 (vdupq_n_f32 (sinC1), t2, y);
             const auto swing = vmlaq_f32 (one, t, y);
-            vst1q_f32 (offset + i, vmlaq_n_f32 (length, swing, modDepth * 0.5f));
+            wrap (vmlaq_n_f32 (length, swing, modDepth * 0.5f));
         }
     }
 #endif
@@ -125,12 +174,31 @@ struct Reverb
         int s = 0;
         if (asleep)
         {
+#ifdef FOUNDRY_NEON
+            // Check a silent mixer tick at once. Ignore sign bits only.
+            if (n == 16)
+            {
+                auto bits = [&] (int k) { return vreinterpretq_u32_f32 (vld1q_f32 (in + k)); };
+                const auto all = vorrq_u32 (vorrq_u32 (bits (0), bits (4)), vorrq_u32 (bits (8), bits (12)));
+                const auto pair = vorr_u32 (vget_low_u32 (all), vget_high_u32 (all));
+                if (((vget_lane_u32 (pair, 0) | vget_lane_u32 (pair, 1)) & 0x7fffffffu) == 0)
+                    return;
+            }
+#endif
             while (s < n && in[s] == 0.0f)
                 ++s;
             if (s == n)
                 return;
             asleep = false, quiet = 0;
         }
+#ifdef FOUNDRY_NEON
+        if (empty)
+        {
+            if (vectorMod && preW + (n - s) <= preDelay)
+                return fillPreDelay (in + s, left + s, right + s, n - s);
+            empty = false;
+        }
+#endif
         float* line[lines];
         for (int i = 0; i < lines; ++i)
             line[i] = buf[i].data();
@@ -167,13 +235,21 @@ struct Reverb
                     modPh[i] -= modPh[i] >= 1.0f ? 1.0f : 0.0f;
                     // At Mod 0 the swing is exactly nothing; the phases still run, so Mod turned up later is as it was.
                     offset[i] = modDepth == 0.0f ? (float) len[i] : (float) len[i] + modDepth * 0.5f * (1.0f + sin2pi (modPh[i]));
+#ifdef FOUNDRY_NEON
+                    const float at = (float) w[i] - offset[i];
+                    offset[i] = at + (at < 0.0f ? (float) size[i] : 0.0f);
+#endif
                 }
             }
             float d[lines], sum = 0.0f;
             for (int i = 0; i < lines; ++i)
             {
+#ifdef FOUNDRY_NEON
+                const float at = offset[i];
+#else
                 float at = (float) w[i] - offset[i];
                 at += at < 0.0f ? (float) size[i] : 0.0f; // a hair under 0, plus the size, can round up to it: the guards
+#endif
                 const int i0 = (int) at;
                 const float frac = at - (float) i0;
                 const float* const b = line[i];

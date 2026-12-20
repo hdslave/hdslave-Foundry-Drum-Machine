@@ -181,6 +181,9 @@ struct Voice
     float muteKnob = 0.0f, muteRate = 0.0f, muteCoef = 1.0f; // the Mute Decay its fade was last worked out for
     float bendMix = 1.0f;
     bool inverse = false, ownMute = false;
+#ifdef FOUNDRY_NEON
+    bool preparedLevel = false;
+#endif
     // Corners fixed in hertz, set from their 48 kHz coefficients for the rate in use (at 48 kHz those exactly).
     float couple = 0.0015f, rate = 48000.0f; // 909 kick output coupling (about 11.5 Hz) and last strike rate
 
@@ -395,6 +398,9 @@ struct Voice
         amp = (1.0f - vs + vs * velocity) * (1.0f + accent * p[V::accent]);
         float decayMul = 1.0f;
 #ifdef FOUNDRY_NEON
+        if (!sh.neon && preparedLevel)
+            levelDb = 1e9f;
+        preparedLevel = false;
         if (!sh.neon || (!steadyControl && !mixOnly))
 #endif
         {
@@ -423,7 +429,9 @@ struct Voice
         // Cache only coefficients left intact by render, retune and clearState.
         // A voice decay change or decay LFO leaves the circuit filters,
         // pitch sweeps and short attack envelopes alone.
-        sameCircuit = reuse && cachedModel == model && !changedRate && lastKitDecay == sh.kitDecay;
+        // prepare() replaces every voice when the sample rate changes.
+        // The DC pole still takes the actual first strike's floating-point mode.
+        sameCircuit = reuse && cachedModel == model && lastKitDecay == sh.kitDecay;
         sameShape = sameCircuit && lastDecay == decay;
         lastDecay = decay;
         lastKitDecay = sh.kitDecay;
@@ -447,7 +455,7 @@ struct Voice
         // The shared chain.
         fenv = 1.0f;
 #ifdef FOUNDRY_NEON
-        if (!reuse || cachedModel < 0 || filterDecay != p[V::fltDecay] || changedRate)
+        if (!reuse || cachedModel < 0 || filterDecay != p[V::fltDecay])
         {
             filterDecay = p[V::fltDecay];
             if (reuse && sh.envDecay == filterDecay)
@@ -478,6 +486,37 @@ struct Voice
 #endif
         control (sh, ! wasActive);
     }
+
+#ifdef FOUNDRY_NEON
+    // Only transfer the static, keyed parts of a strike into a fresh voice.
+    // No noise, phase, resonator energy, gates, controls or envelope levels.
+    void copyCircuit (const Voice& seed)
+    {
+        cachedModel = seed.cachedModel;
+        lastSemis = seed.lastSemis;
+        hz = seed.hz;
+        decayKnob = seed.decayKnob;
+        decayBase = seed.decayBase;
+        lastDecay = seed.lastDecay;
+        lastKitDecay = seed.lastKitDecay;
+        filterDecay = seed.filterDecay;
+        fenvTick = seed.fenvTick;
+        for (int i = 0; i < 3; ++i) res[i].r = seed.res[i].r;
+        std::copy_n (seed.ec, 4, ec);
+        std::copy_n (seed.x, 14, x);
+        std::copy_n (seed.lpa, 2, lpa);
+        std::copy_n (seed.f, 5, f);
+        for (auto& filter : f) filter.clear();
+        std::copy_n (seed.metalBase, 6, metalBase);
+        std::copy_n (seed.gain, 6, gain);
+        ratio = seed.ratio;
+        bendMul = seed.bendMul;
+        pcoef = seed.pcoef;
+        rampLen = seed.rampLen;
+        quant = seed.quant;
+        holdLen = seed.holdLen;
+    }
+#endif
 
     void choke()
     {

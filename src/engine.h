@@ -64,7 +64,7 @@ struct Engine
 #ifdef FOUNDRY_NEON
     // Offset successive queue heads by one cache line to avoid a four-set
     // collision when simultaneous notes read all sixteen heads.
-    Hit queue[voiceCount][queueSize + 1];
+    alignas (32) Hit queue[voiceCount][queueSize + 1];
 #else
     Hit queue[voiceCount][queueSize];
 #endif
@@ -184,8 +184,38 @@ struct Engine
         delay.prepare ((float) rate);
         masterValid = false; // the rate and the lines' lengths are new: every coefficient is worked out again
         applyMaster();
+#ifdef FOUNDRY_NEON
+        for (auto& v : voices) v.cachedModel = -1;
+#endif
         reset();
+#ifdef FOUNDRY_NEON
+        // Activation runs outside process(), possibly on a different thread.
+        // Seed only the nearest/flush path, then restore the full host FPSCR.
+        unsigned saved;
+        asm volatile ("vmrs %0, fpscr" : "=r" (saved) :: "memory");
+        asm volatile ("vmsr fpscr, %0" :: "r" ((saved & ~(3u << 22)) | (1u << 24)) : "memory");
+        prepareCircuits();
+        asm volatile ("vmsr fpscr, %0" :: "r" (saved) : "memory");
+#endif
     }
+
+#ifdef FOUNDRY_NEON
+    [[gnu::noinline]] void prepareCircuits()
+    {
+        Shared setup = sh;
+        setup.neon = true;
+        setup.lfoBeats = 0.0;
+        for (auto& voice : voices)
+        {
+            Voice seed = voice;
+            seed.trigger (1.0f, 0.0f, 0.0f, setup);
+            voice.copyCircuit (seed);
+            voice.levelGain = seed.levelGain;
+            voice.levelDb = seed.levelDb;
+            voice.preparedLevel = true;
+        }
+    }
+#endif
 
     void reset()
     {
@@ -205,6 +235,12 @@ struct Engine
             Voice fresh;
             fresh.init (i);
             std::copy_n (voices[i].p, V::count, fresh.p);
+#ifdef FOUNDRY_NEON
+            // A reset can run on the audio thread. Keep matching coefficients
+            // without preparing the voices again or retaining their tails.
+            if (voices[i].cachedModel >= 0)
+                fresh.copyCircuit (voices[i]);
+#endif
             voices[i] = fresh;
             sounding[i] = {};
             stoppedHits[i] = 0;
@@ -808,7 +844,16 @@ struct Engine
                                               9 / 16.f, 10 / 16.f, 11 / 16.f, 12 / 16.f, 13 / 16.f, 14 / 16.f, 15 / 16.f, 1.f };
         if (tickIdle)
         {
-            std::memset (key, 0, sizeof (float) * (size_t) n);
+#ifdef FOUNDRY_NEON
+            if (n == tick)
+            {
+                const auto z = vdupq_n_f32 (0.0f);
+                for (int i = 0; i < tick; i += 4)
+                    vst1q_f32 (key + i, z);
+            }
+            else
+#endif
+                std::memset (key, 0, sizeof (float) * (size_t) n);
             gain = volume;
             gainFrames = 0;
             std::memset (left, 0, sizeof (float) * (size_t) n);
