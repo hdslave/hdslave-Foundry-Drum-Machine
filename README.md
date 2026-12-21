@@ -483,7 +483,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Build `0.7.2-sp16.3` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Build `0.7.2-sp16.4` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -493,7 +493,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-neon-parity sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.2-sp16.3-SP-16.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.2-sp16.4-SP-16.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
@@ -726,6 +726,43 @@ The ARMv7 binaries used for the comparisons have these SHA-256 digests.
 | `0.7.2-sp16.1` | `9da0bec4b6878142f52877348c1f0b57f0a83b0cf515b319ed2694441195059d` |
 | `0.7.2-sp16.2` | `cafca4b64326ffcbd42613a7cac573d08930daf186147e8faadac3978e154097` |
 | `0.7.2-sp16.3` | `7737b17818b07eef213eb919853887e39477392849bf15ae656508b73498ddc9` |
+| `0.7.2-sp16.4` | `1cea13759e565b2addea7b39ff38ae954c4b70fd2fd6a1480f4361ecc38423a9` |
+
+#### Independent drum tails in 0.7.2-sp16.4
+
+On the SP-16 build, a drum struck again while its previous hit is still sounding
+keeps both. Each of the sixteen drums keeps its own attack voice and a shared
+pool of sixteen tail slots carries the earlier hit. With Choke off, a kick no
+longer cuts its own tail, and nothing cuts a different drum's tail. A choke
+group still cuts the other drums in its group, note-specific and track-wide
+chokes still stop their hits, and the flam and sub-step rolls of one trigger
+keep their original retriggering. The desktop and MPC Sample builds do not
+compile the extra voices and keep their sound unchanged.
+
+The policy change moves the sound of every repeated hit on the SP-16, so all
+97 standard and 106 DriftOS audio renders were regenerated from this build.
+The non-NEON ARM build matches the NEON build for all 106 renders. The host
+tests also check that a retriggered kick, a snare sounding beside it, a
+note-id cut and the factory hat choke behave as before.
+
+These are Cortex-A9 QEMU guest instructions per 64-frame process call at
+44.1 kHz, in DriftOS audio mode. Each scene runs one second; the counts are
+the mean and peak over the measured callbacks. `sp16.3` is the released
+build; `sp16.4` is this build.
+
+| Scene | sp16.3 mean / peak | sp16.4 mean / peak |
+| --- | ---: | ---: |
+| Single 16-pad strike after silence | 110,131.8 / 252,840 | 110,410.7 / 253,440 |
+| Four cold pads | 49,566.0 / 113,227 | 49,826.4 / 113,783 |
+| Two 16-pad strikes 12 samples apart after silence | 110,108.2 / 259,111 | 185,750.6 / 424,597 |
+| Repeated 16-pad strikes | 245,800.3 / 264,693 | 400,928.7 / 475,672 |
+| Repeated 16-pad strikes with a 12-sample double | 245,806.6 / 282,736 | 402,133.0 / 523,648 |
+| Two kicks 186 ms apart | 10,425.2 / 15,349 | 13,316.9 / 23,591 |
+
+A single strike per drum creates no tails and its mix hash is unchanged.
+Repeated-hit scenes pay for the additional tail voices: the dense scenes
+peak around 524,000 guest instructions, up from about 283,000. Physical SP-16
+timing and listening remain pending.
 
 `make sp16-test` checks all 97 normal ARM renders and runs six targeted checks with
 DriftOS's rounding and flush settings.
@@ -733,23 +770,22 @@ DriftOS's rounding and flush settings.
 1. Nine block lengths with repeated strikes, model changes, modulation and automation.
 2. Live circuit edits, pitch changes and mix ramps at 7, 37 and 64 frames.
 3. Edits around delayed strikes and control ticks at 1, 7, 16, 37, 64 and 128 frames.
-4. At those same sizes, layer routing, choke tails, retriggering and waking from silence,
-   compared against `0.7.1-sp16.4`.
+4. At those same sizes, layer routing, choke tails, retriggering and waking from silence.
 5. At seven block sizes, leaving and re-entering the plain hit path, with a stopped probability
-   draw, live choke edits and duck ramps, compared against `0.7.1-sp16.5`.
-6. Cold double strikes with and without live edits to a voice and the reverb,
-   compared against `0.7.2-sp16.2` at 1, 7, 37, 64 and 128 frames. The 37-frame case includes a reset.
+   draw, live choke edits and duck ramps.
+6. Cold double strikes with and without live edits to a voice and the reverb at 1, 7, 37, 64 and
+   128 frames. The 37-frame case includes a reset.
 
 The normal ARM tests run without flush-to-zero, so they exercise the scalar path.
 `make sp16-test` also runs `make sp16-driftos-check`. It compares the complete mix and
-side-chain fingerprint list with [106 renders](tests/fingerprint-sp16-driftos.txt) from
-the released `0.7.2-sp16.1` ARM binary in DriftOS audio mode. The extra nine renders
+side-chain fingerprint list with [106 renders](tests/fingerprint-sp16-driftos.txt)
+in DriftOS audio mode, including ungrouped retriggers with overlapping tails. The extra nine renders
 cover repeated automation at five block sizes and a high-pitch sweep at 1, 7, 37 and
 64 frames. The sweep switches models and reverb modulation while both return levels move.
 A missing render, non-finite sample or mismatch between the two key channels fails the test.
 
 `make sp16-neon-parity` also builds the plug-in without NEON and compares all 106
-renders under the same floating-point settings. Both builds must match the release.
+renders under the same floating-point settings. Both builds must match the fingerprints.
 
 ### SP-16 artwork and validation
 
@@ -773,7 +809,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.2-sp16.3-SP-16.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.2-sp16.4-SP-16.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.

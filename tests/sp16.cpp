@@ -596,6 +596,51 @@ void cuts (const clap_plugin_factory* f)
     std::puts ("Retrigger and note-id cuts passed, including a pending flam and a delayed linked hit.");
 }
 
+void polyphony (const clap_plugin_factory* f)
+{
+    for (int model = 0; model < modelCount; ++model)
+    {
+        Host solo (f), played (f);
+        for (auto* h : { &solo, &played })
+        {
+            h->set (M::clip, 0);
+            h->set (voiceId (0, V::model), model);
+            h->set (voiceId (0, V::decay), 1);
+            h->set (voiceId (0, V::velSens), 1);
+            h->set (voiceId (0, V::pan), -1);
+            h->set (voiceId (2, V::pan), 1);
+            h->block (64, { note (36, 10), note (37, 11) });
+            for (int i = 0; i < 7; ++i) h->block();
+        }
+        auto ghost = note (36, 12);
+        ghost.header.time = 7;
+        ghost.velocity = 0;
+        played.block (64, { note (36, 10, CLAP_EVENT_NOTE_OFF), note (37, 11, CLAP_EVENT_NOTE_OFF), ghost });
+        solo.block();
+        for (int i = 0; i < 12; ++i)
+        {
+            solo.block();
+            played.block();
+        }
+        CHECK (played.audio[0] == solo.audio[0]); // the old kick rings through the silent retrigger
+        CHECK (played.audio[1] == solo.audio[1]); // the kick and both releases leave the snare alone
+        CHECK (played.keyPeak > .001f);
+        played.block (64, { note (36, 10, CLAP_EVENT_NOTE_CHOKE) });
+        for (int i = 0; i < 16; ++i) played.block();
+        CHECK (played.keyPeak == 0); // the host can still cut the original strike by id
+    }
+
+    Host hats (f);
+    hats.set (voiceId (8, V::decay), 1);
+    hats.set (voiceId (7, V::level), -60);
+    hats.block (64, { note (43, 21) });
+    for (int i = 0; i < 8; ++i) CHECK (hats.block() > .001);
+    hats.block (64, { note (39, 22) });
+    for (int i = 0; i < 80; ++i) hats.block();
+    CHECK (hats.block() == 0); // the factory hat cut group still works
+    std::puts ("Kick retriggers and overlapping snare tails ring out. Note-id and hat cuts still work.");
+}
+
 void demo (const clap_plugin_factory* f, const std::string& dir)
 {
     Host h (f);
@@ -740,6 +785,7 @@ int main (int argc, char** argv)
     performance (f, argv[2]);
     repaint (f);
     cuts (f);
+    polyphony (f);
     demo (f, argv[2]);
     entry->deinit();
     dlclose (lib);

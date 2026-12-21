@@ -13,6 +13,8 @@ Foundry is a 16-voice drum machine. Each pad has its own 808, 909 or 606 model. 
 
 The host supplies the sequence. Use the physical pads, MIDI or the host sequencer for recording. Auditions play inside Foundry without sending a note to the recorder. A drum rings out after note release unless its gate, choke group or the host cuts it.
 
+On DriftOS, separate hits on a drum with Choke off can ring together. Foundry has sixteen drum voices and a shared pool of sixteen extra tails. Consecutive strokes within a flam or sub-step roll keep their original articulation.
+
 ## Live rolls with the touchstrip
 
 Use the physical pads in **SCALE** mode with the mapping above. The touchscreen stays available for selection and editing. Independent rolls on several drums need DriftOS 0.0.6-alpha or newer, which repeats each held plug-in pad on its own. The host supplies the timing.

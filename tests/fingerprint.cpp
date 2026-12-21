@@ -225,7 +225,7 @@ uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool rese
 #include "audio_checks.h"
 
 #if defined(__arm__)
-// Golden renders from the pre-NEON ARMv7 plug-in with DriftOS's audio FPSCR.
+// ARMv7 golden renders with DriftOS's audio FPSCR and independent ungrouped retriggers.
 // Strike the same voices repeatedly, then change individual cache inputs.
 // The cuts exercise both SIMD widths, the unaligned tails and one-frame calls.
 int sp16NeonChecks()
@@ -266,7 +266,7 @@ int sp16NeonChecks()
     {
         s.block = block;
         const uint64_t hash = render (s);
-        if (hash != 0x999b5dcc3e7eadafull)
+        if (hash != 0x8bf23b40f785366full)
         {
             std::fprintf (stderr, "SP-16 NEON: block %u produced %016llx\n", block, (unsigned long long) hash);
             ++failures;
@@ -311,12 +311,11 @@ int sp16NeonChecks()
         edits.events.push_back ({ at + 135, Event::param, "LT Pan", i % 2 ? -0.7 : 0.15 });
         edits.events.push_back ({ at + 193, Event::param, "BD Level", i % 2 ? -12.0 : -3.0 });
     }
-    // Captured from the SP-16 0.7.1-sp16.2 binary with the same FPSCR.
     for (unsigned block : { 7, 37, 64 })
     {
         edits.block = block;
         const uint64_t hash = render (edits);
-        if (hash != 0x5717ab6f6ecbc1d7ull)
+        if (hash != 0x48aa4a9e5b075028ull)
         {
             std::fprintf (stderr, "SP-16 edits: block %u produced %016llx\n", block, (unsigned long long) hash);
             ++failures;
@@ -364,7 +363,7 @@ int sp16NeonChecks()
     {
         timing.block = block;
         const uint64_t hash = render (timing);
-        if (hash != 0x0c13277763084eb0ull)
+        if (hash != 0x964e7af27f6f16c7ull)
         {
             std::fprintf (stderr, "SP-16 timing: block %u produced %016llx\n", block, (unsigned long long) hash);
             ++failures;
@@ -372,7 +371,7 @@ int sp16NeonChecks()
     }
     std::printf ("SP-16 timing: 6 block sizes, %d changed\n", failures - beforeTiming);
 
-    // Reference from 0.7.1-sp16.4. The first block is replayed after
+    // The first block is replayed after
     // reset. Reassign layers between hits, including a self-link, and
     // wake a choked layer while its old tail is still fading.
     Scenario layers {};
@@ -413,7 +412,7 @@ int sp16NeonChecks()
     {
         layers.block = block;
         const uint64_t hash = render (layers, nullptr, true);
-        if (hash != 0xef1d4a52d078aaf3ull)
+        if (hash != 0x48dd80cdb2b10dd1ull)
         {
             std::fprintf (stderr, "SP-16 layers: block %u produced %016llx\n", block, (unsigned long long) hash);
             ++failures;
@@ -421,7 +420,7 @@ int sp16NeonChecks()
     }
     std::printf ("SP-16 layers: 6 block sizes, %d changed\n", failures - beforeLayers);
 
-    // Reference from 0.7.1-sp16.5. Leave and re-enter the plain hit path,
+    // Leave and re-enter the plain hit path,
     // including a stopped probability draw, live choke edits and duck ramps.
     Scenario hits {};
     hits.rate = 44100;
@@ -453,7 +452,7 @@ int sp16NeonChecks()
     {
         hits.block = block;
         const uint64_t hash = render (hits);
-        if (hash != 0x31c298ae1ebcefeaull)
+        if (hash != 0x5b5b8864831fa94dull)
         {
             std::fprintf (stderr, "SP-16 scheduling: block %u produced %016llx\n", block, (unsigned long long) hash);
             ++failures;
@@ -461,7 +460,7 @@ int sp16NeonChecks()
     }
     std::printf ("SP-16 scheduling: 7 block sizes, %d changed\n", failures - beforeHits);
 
-    // Reference from 0.7.2-sp16.2. Two full strikes 12 samples apart
+    // Two full strikes 12 samples apart
     // after 128 silent blocks. Include the return after the pre-delay.
     Scenario cold {};
     cold.rate = 44100;
@@ -485,7 +484,7 @@ int sp16NeonChecks()
             }
         }
     };
-    checkCold ("cold hit", 0xeb783270154c8d81ull);
+    checkCold ("cold hit", 0x2bf16ef4ff98bbdaull);
 
     // Change a circuit before its first hit, let the smallest rings wrap
     // and then shorten the pre-delay while it still holds the attack.
@@ -495,7 +494,7 @@ int sp16NeonChecks()
     cold.events.push_back ({ 8257, Event::param, "Reverb Mod", 1 });
     cold.events.push_back ({ 9893, Event::param, "Reverb Pre-Delay", 38 });
     cold.events.push_back ({ 9911, Event::param, "Reverb Pre-Delay", 0 });
-    checkCold ("cold edits", 0x4958d4ebd3868fdbull);
+    checkCold ("cold edits", 0xb40e0e7d09d00119ull);
     std::printf ("SP-16 cold hits: 5 block sizes, %d changed\n", failures - beforeCold);
     return failures;
 }

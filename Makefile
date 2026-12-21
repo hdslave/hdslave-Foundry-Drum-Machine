@@ -78,7 +78,7 @@ clean:
 # SP-16. Bake the art with the build machine's compiler, then cross-compile the plug-in.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.2-sp16.3"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.2-sp16.4"' -Ithird_party/sp16plugins
 SP16_FONTS := assets/fonts/BarlowCondensed-BoldItalic.ttf assets/fonts/Barlow-SemiBold.ttf
 SP16_HEADERS := $(HEADERS) $(OUT)/sp16-art.h $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot

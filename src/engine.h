@@ -44,10 +44,17 @@ struct Engine
     // Even at 1000 BPM a 1/64 roll has at most 31 overlapping groups
     // (88 ms of nudge/humanize + 7/8 of a half beat), plus 40 flam hits.
     static constexpr int queueSize = 320;
+#ifdef FOUNDRY_SP16
+    // Every drum has its own attack voice. Retriggers share a pool of decay voices.
+    static constexpr int renderVoiceCount = 2 * voiceCount;
+    static constexpr uint32_t tailMask = UINT32_MAX << voiceCount;
+#else
+    static constexpr int renderVoiceCount = voiceCount;
+#endif
 
     void* meterContext = nullptr;
     void (*meterStrike) (void*, int, float, uint64_t) = nullptr; // voice, strength, the hit's time in samples
-    Voice voices[voiceCount];
+    Voice voices[renderVoiceCount];
     float m[M::count] {};
     // The kit values (and rate/tempo) the master coefficients were last worked out for, exactly: a kit write that
     // changes nothing for a subgroup leaves its coefficients as they are.
@@ -82,7 +89,11 @@ struct Engine
     int queued[voiceCount] {};
     int64_t nextDue = INT64_MAX;
     uint32_t stoppedHits[voiceCount] {};
-    NoteAddress origin, sounding[voiceCount];
+    NoteAddress origin, sounding[renderVoiceCount];
+#ifdef FOUNDRY_SP16
+    uint32_t soundingStrike[voiceCount] {};
+    int64_t tailStarted[voiceCount] {};
+#endif
     void hostNote (NoteAddress address, float velocity)
     {
         origin = address;
@@ -118,6 +129,17 @@ struct Engine
                 if (!matches (queue[v][j].source)) queue[v][keep++] = queue[v][j];
             queued[v] = keep;
         }
+#ifdef FOUNDRY_SP16
+        for (unsigned mask = activeMask & tailMask; mask; mask &= mask - 1)
+        {
+            const int v = firstVoice (mask);
+            if (matches (sounding[v]))
+            {
+                voices[v].choke();
+                voices[v].hostFadeLimit = limit;
+            }
+        }
+#endif
         findNextDue();
     }
     uint32_t notes = 0; // notes played, numbering their hits
@@ -205,8 +227,9 @@ struct Engine
         Shared setup = sh;
         setup.neon = true;
         setup.lfoBeats = 0.0;
-        for (auto& voice : voices)
+        for (int v = 0; v < voiceCount; ++v)
         {
+            auto& voice = voices[v];
             Voice seed = voice;
             seed.trigger (1.0f, 0.0f, 0.0f, setup);
             voice.copyCircuit (seed);
@@ -301,6 +324,10 @@ struct Engine
 #endif
             voices[v].steadyControl = false;
             voices[v].p[off] = value;
+#ifdef FOUNDRY_SP16
+            if (activeMask & tailMask)
+                updateTailParam (v, off, value);
+#endif
 #ifdef FOUNDRY_NEON
             if (off >= V::prob && off <= V::nudge)
             {
@@ -687,15 +714,81 @@ struct Engine
 #endif
     }
 
+#ifdef FOUNDRY_SP16
+    [[gnu::noinline]] void updateTailParam (unsigned drum, unsigned offset, float value)
+    {
+        for (unsigned mask = activeMask & tailMask; mask; mask &= mask - 1)
+        {
+            auto& tail = voices[firstVoice (mask)];
+            if ((unsigned) tail.index != drum)
+                continue;
+            tail.p[offset] = value;
+            tail.steadyControl = false;
+#ifdef FOUNDRY_NEON
+            tail.mixOnly = false;
+#endif
+        }
+    }
+
+    [[gnu::noinline]] void keepTail (int v)
+    {
+        const unsigned free = ~activeMask & tailMask;
+        int slot = free ? firstVoice (free) : -1;
+        if (slot < 0)
+        {
+            // A full pool can replace a tail of this drum. Other drums keep their decay.
+            for (int i = voiceCount; i < renderVoiceCount; ++i)
+                if (voices[i].index == v && (slot < 0 || tailStarted[i - voiceCount] < tailStarted[slot - voiceCount]))
+                    slot = i;
+            if (slot < 0)
+                return;
+        }
+        const float displaced = free ? 0.0f : voices[slot].lastOut;
+        auto& voice = voices[v];
+        voices[slot] = voice;
+        sounding[slot] = sounding[v];
+        tailStarted[slot - voiceCount] = now;
+        activeMask |= 1u << slot;
+        voice.clearState();
+        voice.active = false;
+        voice.lastOut = 0.0f;
+        voice.declick = displaced;
+        if (displaced != 0.0f)
+            voice.declickCoef = std::exp (-sh.invRate / 0.002f);
+    }
+
+    void chokeTails (int v, int group, uint32_t firing)
+    {
+        for (unsigned mask = activeMask & tailMask; mask; mask &= mask - 1)
+        {
+            auto& tail = voices[firstVoice (mask)];
+            if ((tail.index == v || ! ((firing >> tail.index) & 1u)) && groupOf (tail.index) == group)
+                tail.choke();
+        }
+    }
+#endif
+
     // `firing`: the voices hit on this sample, which this hit does not choke.
     void fire (int v, const Hit& h, uint32_t firing)
     {
         Voice& voice = voices[v];
         const int group = groupOf (v);
         if (group != 0)
+        {
             for (int u = 0; u < voiceCount; ++u)
                 if (u != v && ! ((firing >> u) & 1u) && groupOf (u) == group)
                     voices[u].choke();
+#ifdef FOUNDRY_SP16
+            if (activeMask & tailMask)
+                chokeTails (v, group, firing);
+#endif
+        }
+#ifdef FOUNDRY_SP16
+        // A flam or roll belonging to one trigger keeps its original articulation.
+        else if (voice.active && !voice.fading && !voice.draining && soundingStrike[v] != h.note)
+            keepTail (v);
+        soundingStrike[v] = h.note;
+#endif
         sounding[v] = h.source;
         voice.trigger (h.velocity, h.accent, h.transpose, sh);
         if (meterStrike) meterStrike (meterContext, v, h.velocity, (uint64_t) now);
@@ -947,7 +1040,11 @@ struct Engine
 
             if (v.index == scVoice)
                 for (int i = 0; i < n; ++i)
+#ifdef FOUNDRY_SP16
+                    key[i] = index < voiceCount ? buf[i] : key[i] + buf[i];
+#else
                     key[i] = buf[i];
+#endif
         }
 #ifdef FOUNDRY_NEON
         if (single)
