@@ -764,11 +764,26 @@ void resetHits (const clap_plugin_factory* f)
     CHECK (live (a) == live (b));
     for (Host* h : { &a, &b }) h->screen->on_close (h->p);
 }
+
+// What other hosts look for in the file, a pad map or a screen of their own, stays out of the SP-16 build.
+void onlyThisEdition (const char* library)
+{
+    FILE* f = std::fopen (library, "rb");
+    CHECK (f);
+    std::string bytes;
+    char part[4096];
+    for (size_t n; (n = std::fread (part, 1, sizeof part, f)) > 0;) bytes.append (part, n);
+    std::fclose (f);
+    CHECK (bytes.find ("com.hdslave.foundry") != std::string::npos);
+    for (const char* theirs : { "pad_layout", "melodee.screen", "sample.screen" })
+        CHECK (bytes.find (theirs) == std::string::npos);
+}
 } // namespace
 
 int main (int argc, char** argv)
 {
     CHECK (argc == 3);
+    onlyThisEdition (argv[1]);
     void* lib = dlopen (argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { std::fprintf (stderr, "%s\n", dlerror()); return 1; }
     const auto* entry = static_cast<const clap_plugin_entry*> (dlsym (lib, "clap_entry"));

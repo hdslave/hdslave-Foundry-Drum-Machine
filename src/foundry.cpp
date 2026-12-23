@@ -33,6 +33,7 @@ const clap_plugin_descriptor descriptor {
     features,
 };
 
+#ifndef FOUNDRY_SP16
 // The kit's pads as Melodee reads them from a drum plug-in's library: with this, a plug-in track on Foundry plays
 // its pads as a kit (pads A01-A16 are notes 36-51, in padVoice's order) and names them. Kept in the binary by
 // voicesJson() below; host.cpp checks it against the note names.
@@ -51,6 +52,7 @@ const char* voicesJson()
     const char* volatile json = drumMapJson;
     return json;
 }
+#endif
 
 struct Plugin
 {
@@ -459,7 +461,9 @@ const clap_plugin_note_name noteNameExtension { noteNameCount, noteNameGet };
 bool pluginInit (const clap_plugin* plugin)
 {
     auto& p = of (plugin);
+#ifndef FOUNDRY_SP16
     (void) voicesJson();
+#endif
 #ifdef FOUNDRY_SP16
     initEditor (p);
 #else

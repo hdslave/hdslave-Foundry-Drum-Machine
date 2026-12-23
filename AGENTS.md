@@ -49,7 +49,7 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
   - The pad layout comes from `padVoice[]` in `src/params.h`.
   - Tests address voices with `padKey(v)`.
 - **Parameter ids.** The kit's are 0-63. Voice v's are at 64 + 64v + offset; slots past 8 are at `V::slot8`. Every voice block is a multiple of three and starts with its Level.
-- **Drum map.** `drumMapJson` in `src/foundry.cpp` tells hdslaveOS to play the pads as drums (notes 36-51).
+- **Drum map.** `drumMapJson` in `src/foundry.cpp` tells hdslaveOS to play the pads as drums (notes 36-51). The SP-16 build leaves it out: DriftOS sets the pads itself, and `clap.note-name` names their keys.
 - **Side-chain key.** A second stereo output port, "SC Key", carries the SC Source voice before its Level. hdslaveOS keys its master compressor from it.
 - **Reference recordings** used for fitting stay in ignored `build/ref/`: never commit them.
 
