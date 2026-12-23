@@ -1,6 +1,6 @@
 # hdslave Foundry for SP-16
 
-Foundry is a 16-voice drum machine. Each pad has its own 808, 909 or 606 model. You can mix all three in one kit.
+Foundry is a 16-voice drum machine. Each pad has its own 808, 909 or 606 model. You can mix all three in one kit. A drum can also play a WAV file of your own, over its synth sound or in place of it.
 
 ![Bass drum controls and 16 touch pads](voice.png)
 
@@ -78,11 +78,43 @@ On the XY pad, **LATCH** leaves both values where you lift your finger. Tap it t
 
 For a filter sweep, choose a filter type under **SHAPE → Filter** first. To hear circuit bending on **Drive**, turn up **Bend Mix** under **SHAPE → Bend**. For a delay throw, turn up the delay level under **FX → Delay**.
 
+## Load your own WAV files
+
+![The WAVE tab with a file's outline, its four keys and six controls](wave.png)
+
+Each drum holds one WAV file. Put your files in the **Samples** folder at the root of the stick, in folders if you like. DriftOS records into the same folder.
+
+1. Tap a drum and choose **VOICE → WAVE**, the last tab. Tap **LOAD**.
+2. Turn the selector to move the bar and press it to open a folder or load a file. By touch, tap a row to put the bar on it and tap it again to open or load it. Drag up or down to scroll. **BACK** goes up a folder and **CANCEL** leaves the drum as it was.
+3. Hit the drum. The first file you load sets **Mix** to 100 %, so you hear the file alone. Turn **Mix** down to bring the synth drum back in. At 50 % both play at full level. The badge on the drum's pad reads **WAV** while its file plays alone.
+4. **PREV** and **NEXT** step through the other files in the same folder. With **SELECT** switched to **PLAY**, each one sounds as it loads. **CLEAR** takes the file off the drum.
+
+![The file list](files.png)
+
+| Encoder | Control | What it does |
+| --- | --- | --- |
+| K1 | **Mix** | 0 % is the synth alone, 50 % is both at full level, 100 % is the file alone. |
+| K2 | **Level** | The file's own level, against the synth's. |
+| K3 | **Tune** | ±24 semitones for the file. The drum's Tune, the kit's Tune, the LFO's pitch and Keys Voice move it too. |
+| K4 | **Decay** | 100 % plays the file to its end. Lower values fade it sooner. The kit's Decay moves it too. |
+| K5 | **Start** | Skips the front of the file. The orange flag in the outline marks the place. |
+| K6 | **Reverse** | Plays from the end back to the Start mark. |
+
+Start, Tune, Decay and Reverse are read at each hit. A host that locks parameters to steps can play a different part of a loop on every step. The file runs through the drum's whole chain, so Level, Pan, Filter, Bend, gate, sends, links, flam and choke groups work as they do for the synth. For a drum rack, load a file on all sixteen pads.
+
+- **Formats.** WAV with 8, 16, 24 or 32-bit samples or 32-bit floats, at any sample rate. Stereo files are mixed to mono, and Pan places them.
+- **Length.** A file plays for up to 10 seconds. A longer one keeps its first 10 and shows **FIRST 10 S**. A kit holds 8 MB, about 95 seconds in all.
+- **Saving.** A project or a preset keeps the path of each file and not the sound itself, so keep the files where they are on the stick. When one is gone, the page says **Missing**, the synth drum plays in its place, and the path stays in the project. Put the file back and open the project again to hear it.
+- **Factory kits** clear the files. **808**, **909** and **606** change the synth drum and leave its file alone.
+- **Names.** The list shows letters that the panel's font lacks as **?**. Such files still load. Names that are not valid UTF-8 are left out of the list.
+
+Foundry only reads from the stick. It never changes or deletes a file.
+
 ## Other pages
 
 | Tab | What it changes |
 | --- | --- |
-| **VOICE** | Main puts level, tuning, decay, two circuit controls and pan together. Circuit shows the drum's own controls, split into A and B when needed. Amp covers the envelope, velocity, accent, mute decay and phase. |
+| **VOICE** | Main puts level, tuning, decay, two circuit controls and pan together. Circuit shows the drum's own controls, split into A and B when needed. Amp covers the envelope, velocity, accent, mute decay and phase. Wave plays [your own WAV file](#load-your-own-wav-files). |
 | **SHAPE** | Filter and Bend colour the drum. Sends controls its reverb, delay, ducking, links and choke group. |
 | **RHYTHM** | Steps changes probability, cycle, repeats, flam, nudge and accent on incoming notes. LFO modulates the selected drum. |
 | **KIT** | Master affects the whole kit. Mapping selects Pads or GM and sets the pitched Keys Voice, step length, velocity curve, humanize and clipping. |
@@ -99,4 +131,4 @@ The bottom row starts at note 36. The numbers below are MIDI notes in Pads mode.
 | 40 B2 Bass Drum 2 | 41 RS Rim Shot | 42 CY Crash | 43 OH Open Hat |
 | 36 BD Bass Drum | 37 SD Snare Drum | 38 CP Clap | 39 CH Closed Hat |
 
-The images are 780 × 285 renders from the ARM plug-in. The host adds the preset header and encoder strip. This build has been tested in software. Physical touch response and audio load on the unit still need a hardware test.
+The images are 780 × 285 renders from the ARM plug-in. The host adds the preset header and encoder strip. This build has been tested in software. Physical touch response, file loading and audio load on the unit still need a hardware test.

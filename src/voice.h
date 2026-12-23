@@ -17,6 +17,9 @@
 
 #include "dsp.h"
 #include "params.h"
+#ifdef FOUNDRY_SP16
+#include "wave.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -49,7 +52,13 @@ struct Shared
 #else
     static constexpr bool neon = false;
 #endif
+#ifdef FOUNDRY_SP16
+    WaveRates wave;
+#endif
 };
+#ifdef FOUNDRY_SP16
+static_assert (WaveRates::ticks == tick);
+#endif
 
 // The metal: six square oscillators. The 808's are its six (its cowbell's two among them) and the 606's its six;
 // the 909 style's are a new, denser set (the 909 itself plays samples).
@@ -224,6 +233,10 @@ struct Voice
         count = 0;
         hold = 0;
         lastFc = prevY = clock = held = 0.0f;
+#ifdef FOUNDRY_SP16
+        if (file.layered)
+            file.stop();
+#endif
     }
 
     float decaySeconds (float lfoMul) const
@@ -361,8 +374,19 @@ struct Voice
 
     // --- A hit ------------------------------------------------------------------------------------------------------
     // `velocity` 0..1 after the curve; `accent` how far the accent lifts it (0 none); `transpose` semitones.
+#ifdef FOUNDRY_SP16
+    // `wave`: the drum's own file, null none. With Wave Mix at 100 % it stands in for the circuit, whose cached
+    // coefficients and ring stay as they are.
+    void trigger (float velocity, float accent, float transpose, Shared& sh, const Wave* wave = nullptr)
+#else
     void trigger (float velocity, float accent, float transpose, Shared& sh)
+#endif
     {
+#ifdef FOUNDRY_SP16
+        const bool struck = !wave || p[V::waveMix] < 1.0f;
+#else
+        constexpr bool struck = true;
+#endif
         const bool wasActive = active && !fading && !draining;
         if (fading || draining)
         {
@@ -374,7 +398,8 @@ struct Voice
 #ifdef FOUNDRY_SP16
         hostFadeLimit = 1.0f;
 #endif
-        model = (uint8_t) p[V::model];
+        if (struck)
+            model = (uint8_t) p[V::model];
         invRate = sh.invRate;
         const bool changedRate = rate != sh.rate;
         if (changedRate)
@@ -395,7 +420,9 @@ struct Voice
             }
         }
         const float vs = p[V::velSens];
-        amp = (1.0f - vs + vs * velocity) * (1.0f + accent * p[V::accent]);
+        const float strength = (1.0f - vs + vs * velocity) * (1.0f + accent * p[V::accent]);
+        if (struck)
+            amp = strength;
         float decayMul = 1.0f;
 #ifdef FOUNDRY_NEON
         if (!sh.neon && preparedLevel)
@@ -411,46 +438,51 @@ struct Voice
         }
         const float semis = p[V::tune] + sh.kitTune + transpose;
 #ifdef FOUNDRY_NEON
-        // hz excludes the LFO. The model and the combined pitch below
-        // are the inputs from the last actual calculation.
-        if (!sh.neon || cachedModel != model || lastSemis != semis)
-        {
-            lastSemis = semis;
-            hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f), sh.neon);
-        }
         const bool reuse = sh.neon;
-        if (!reuse || cachedModel != model || decayKnob != p[V::decay])
-        {
-            decayKnob = p[V::decay];
-            decayBase = decaySeconds (1.0f);
-        }
-        const float decay = decayBase * decayMul * sh.kitDecay;
-        // Engine::set invalidates the model on any circuit knob change.
-        // Cache only coefficients left intact by render, retune and clearState.
-        // A voice decay change or decay LFO leaves the circuit filters,
-        // pitch sweeps and short attack envelopes alone.
-        // prepare() replaces every voice when the sample rate changes.
-        // The DC pole still takes the actual first strike's floating-point mode.
-        sameCircuit = reuse && cachedModel == model && lastKitDecay == sh.kitDecay;
-        sameShape = sameCircuit && lastDecay == decay;
-        lastDecay = decay;
-        lastKitDecay = sh.kitDecay;
-#else
-        hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f));
-        const float decay = decaySeconds (decayMul) * sh.kitDecay;
 #endif
-        switch (type)
+        if (struck)
         {
-            case Type::kick: hitKick (decay, sh); break;
-            case Type::rim: hitRim (decay, sh); break;
-            case Type::snare: hitSnare (decay, sh); break;
-            case Type::clap: hitClap (decay, sh); break;
-            case Type::tom: hitTom (decay, sh); break;
-            case Type::hat: hitMetal (decay, sh, false); break;
-            case Type::cymbal: hitMetal (decay, sh, true); break;
-            case Type::cowbell: hitCowbell (decay, sh); break;
-            case Type::clave: hitClave (decay, sh); break;
-            case Type::maraca: hitMaraca (decay, sh); break;
+#ifdef FOUNDRY_NEON
+            // hz excludes the LFO. The model and the combined pitch below
+            // are the inputs from the last actual calculation.
+            if (!sh.neon || cachedModel != model || lastSemis != semis)
+            {
+                lastSemis = semis;
+                hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f), sh.neon);
+            }
+            if (!reuse || cachedModel != model || decayKnob != p[V::decay])
+            {
+                decayKnob = p[V::decay];
+                decayBase = decaySeconds (1.0f);
+            }
+            const float decay = decayBase * decayMul * sh.kitDecay;
+            // Engine::set invalidates the model on any circuit knob change.
+            // Cache only coefficients left intact by render, retune and clearState.
+            // A voice decay change or decay LFO leaves the circuit filters,
+            // pitch sweeps and short attack envelopes alone.
+            // prepare() replaces every voice when the sample rate changes.
+            // The DC pole still takes the actual first strike's floating-point mode.
+            sameCircuit = reuse && cachedModel == model && lastKitDecay == sh.kitDecay;
+            sameShape = sameCircuit && lastDecay == decay;
+            lastDecay = decay;
+            lastKitDecay = sh.kitDecay;
+#else
+            hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f));
+            const float decay = decaySeconds (decayMul) * sh.kitDecay;
+#endif
+            switch (type)
+            {
+                case Type::kick: hitKick (decay, sh); break;
+                case Type::rim: hitRim (decay, sh); break;
+                case Type::snare: hitSnare (decay, sh); break;
+                case Type::clap: hitClap (decay, sh); break;
+                case Type::tom: hitTom (decay, sh); break;
+                case Type::hat: hitMetal (decay, sh, false); break;
+                case Type::cymbal: hitMetal (decay, sh, true); break;
+                case Type::cowbell: hitCowbell (decay, sh); break;
+                case Type::clave: hitClave (decay, sh); break;
+                case Type::maraca: hitMaraca (decay, sh); break;
+            }
         }
         // The shared chain.
         fenv = 1.0f;
@@ -467,7 +499,8 @@ struct Voice
                     sh.envDecay = filterDecay, sh.envTick = fenvTick;
             }
         }
-        cachedModel = reuse ? model : -1;
+        if (struck)
+            cachedModel = reuse ? model : -1;
 #else
         fenvTick = decayCoef (envMs (p[V::fltDecay]) * 0.001f, sh.rate / (float) tick);
 #endif
@@ -478,6 +511,10 @@ struct Voice
             attackPos = 1.0f, attackInc = 0.0f;
         gateLeft = p[V::gate] > 0.0f ? (int64_t) (gateMs (p[V::gate]) * 0.001f * sh.rate) : -1;
         active = true;
+#ifdef FOUNDRY_SP16
+        if (wave || file.layered)
+            file.start (wave, p, semis, strength, decayMul * sh.kitDecay, lfoPitch, sh.wave, struck, wasActive ? lastOut : 0.0f, sh.neon);
+#endif
 #ifdef FOUNDRY_NEON
         // A settled gain ramp with no duck, active LFO or filter
         // survives retriggers. Edits force a fresh control update.
@@ -532,7 +569,11 @@ struct Voice
         // Once the source finishes, flush the processing chain with silence. Advancing
         // oscillators or noise here would change the start of the next strike.
         bool alive = false;
+#ifdef FOUNDRY_SP16
+        if (draining || !file.circuit)
+#else
         if (draining)
+#endif
             std::fill_n (out, n, 0.0f);
         else switch (type)
         {
@@ -547,6 +588,15 @@ struct Voice
             case Type::clave: alive = renderClave (out, n); break;
             case Type::maraca: alive = renderMaraca (out, n); break;
         }
+#ifdef FOUNDRY_SP16
+        if (file.layered && !draining)
+        {
+            const bool playing = file.render (out, n, p, lfoPitch, sh.wave, sh.neon, tickEnd);
+            if (tickEnd && !alive)
+                file.circuit = false; // its ring is over; the file may go on
+            alive = playing || (alive && file.circuitHeard());
+        }
+#endif
         const bool wasFading = fading;
         const int64_t gateAt = gateLeft; // the Gate's fade starts on this sample, when it is in this run
         chain (out, n, sh);
@@ -2014,5 +2064,9 @@ struct Voice
             out[i] = v * g;
         }
     }
+
+#ifdef FOUNDRY_SP16
+    WaveVoice file; // after everything the circuits use, so their fields keep their cache lines
+#endif
 };
 } // namespace foundry

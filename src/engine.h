@@ -12,6 +12,9 @@
 #include "voice.h"
 
 #include <algorithm>
+#ifdef FOUNDRY_SP16
+#include <atomic>
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -202,6 +205,9 @@ struct Engine
 #endif
         sh.rate = (float) rate;
         sh.invRate = (float) (1.0 / rate);
+#ifdef FOUNDRY_SP16
+        sh.wave.set ((float) rate);
+#endif
         reverb.prepare ((float) rate);
         delay.prepare ((float) rate);
         masterValid = false; // the rate and the lines' lengths are new: every coefficient is worked out again
@@ -307,7 +313,7 @@ struct Engine
         {
 #ifdef FOUNDRY_NEON
             // Slots 0–7 and 8–10 are separate ranges in the saved format.
-            if (((off >= V::slot0 && off < V::bendType) || off >= V::slot8)
+            if (((off >= V::slot0 && off < V::bendType) || (off >= V::slot8 && off < V::slot8 + 3))
                 && std::memcmp (&voices[v].p[off], &value, sizeof value))
                 voices[v].cachedModel = -1;
             if (off == V::choke)
@@ -790,7 +796,11 @@ struct Engine
         soundingStrike[v] = h.note;
 #endif
         sounding[v] = h.source;
+#ifdef FOUNDRY_SP16
+        voice.trigger (h.velocity, h.accent, h.transpose, sh, waves[v]);
+#else
         voice.trigger (h.velocity, h.accent, h.transpose, sh);
+#endif
         if (meterStrike) meterStrike (meterContext, v, h.velocity, (uint64_t) now);
         tickIdle = false;
         if (v == scVoice)
@@ -880,6 +890,66 @@ struct Engine
         }
     }
 
+#ifdef FOUNDRY_SP16
+    // --- The drums' own files ---------------------------------------------------------------------------------------
+    // The main thread reads a file and publishes it in `pending`. The audio thread installs it between blocks and puts
+    // the one it replaces in `retired` once no voice reads it, for the main thread to free. Each side only exchanges
+    // pointers: nothing here waits, allocates or frees.
+    const Wave* waves[voiceCount] {};
+    const Wave* leaving[voiceCount] {}; // replaced, and perhaps still fading out in a voice
+    std::atomic<const Wave*> pending[voiceCount] {}, retired[voiceCount] {};
+    unsigned arriving = 0; // drums whose `pending` has not been looked at since the last hand-over
+    unsigned loaded = 0;   // drums with a file, or with an old one on its way out
+    bool handingOver = false;
+
+    static bool plays (const Voice& voice, const Wave* wave) { return voice.file.wave == wave; }
+    // Returns whether a file went back to the main thread.
+    [[gnu::noinline]] bool takeWaves()
+    {
+        bool returned = false;
+        handingOver = false;
+        for (int d = 0; d < voiceCount; ++d)
+        {
+            if (const Wave* old = leaving[d]; old && !retired[d].load (std::memory_order_acquire)
+                && std::none_of (voices, voices + renderVoiceCount, [old] (const Voice& v) { return plays (v, old); }))
+            {
+                retired[d].store (old, std::memory_order_release);
+                leaving[d] = nullptr;
+                returned = true;
+            }
+            if (((arriving >> d) & 1u) && !leaving[d])
+            {
+                arriving &= ~(1u << d);
+                if (pending[d].load (std::memory_order_relaxed))
+                {
+                    const Wave* next = pending[d].exchange (nullptr, std::memory_order_acq_rel);
+                    leaving[d] = waves[d];
+                    waves[d] = next == &noWave ? nullptr : next;
+                    // The old file stops as an outside cut does, within 20 ms.
+                    const float limit = decayCoef (0.013f, (float) rate);
+                    for (auto& voice : voices)
+                        if (leaving[d] && plays (voice, leaving[d]))
+                            voice.choke(), voice.hostFadeLimit = limit;
+                }
+            }
+            handingOver |= leaving[d] != nullptr;
+            const unsigned bit = 1u << d;
+            loaded = waves[d] || leaving[d] ? loaded | bit : loaded & ~bit;
+        }
+        handingOver |= arriving != 0;
+        return returned;
+    }
+    // A file may hold more silence than a host waits for before it lets a quiet plug-in sleep.
+    bool playingWave() const
+    {
+        if (loaded)
+            for (unsigned mask = activeMask; mask; mask &= mask - 1)
+                if (voices[firstVoice (mask)].file.wave)
+                    return true;
+        return false;
+    }
+
+#endif
     // --- Rendering ------------------------------------------------------------------------------------------------
     // The mix into left / right; the side-chain source voice alone into keyL / keyR (either may be null).
     void render (float* left, float* right, uint32_t frames, float* keyL = nullptr, float* keyR = nullptr)

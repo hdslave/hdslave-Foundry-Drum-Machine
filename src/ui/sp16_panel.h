@@ -31,6 +31,158 @@ struct Canvas : Paper
             std::copy_n (rows[j] + 9, 8, dst + w - 8);
         }
     }
+    // The same skins at another height: the corners as they are, the rows between them spread out.
+    template <size_t H> void plate (int x, int y, int w, int h, const Ink (&rows)[H][17]) const
+    {
+        for (int j = 0; j < h; ++j)
+        {
+            const Ink (&row)[1][17] = *reinterpret_cast<const Ink (*)[1][17]> (
+                &rows[j < 8 ? j : j >= h - 8 ? int (H) - h + j : 8 + (j - 8) * (int (H) - 17) / (h - 17)]);
+            panel (x, y + j, w, row);
+        }
+    }
+    // A file's name in the letters the fonts have, one for each of its characters, cut to the width with dots.
+    void fileName (type::Role role, int x, int cy, int width, const char* text, Ink colour) const
+    {
+        char line[128];
+        size_t n = 0;
+        for (; *text && n < sizeof line - 4; ++text)
+            if ((*text & 0xc0) != 0x80) line[n++] = (unsigned char) *text < 0x80 ? *text : '?';
+        line[n] = 0;
+        while (n && type::Line (role, line, false).width > width) std::strcpy (line + --n, "...");
+        textLayer ().label (role, x, cy, width, line, colour);
+    }
+    void key (int x, int y, int w, int h, const char* name, bool usable, bool held) const
+    {
+        if (held)
+            plate (x, y, w, h, skin::active);
+        else
+            plate (x, y, w, h, skin::nav);
+        textLayer ().label (type::Nav, x + 4, y + h / 2 + 1, w - 8, name, held ? ink : usable ? white : 0xff5d7480, true);
+    }
+    // `notice`: why the last file was refused, shown in place of the name until the next touch.
+    void waveCard (int x, int y, int w, int h, const WaveFiles::Slot& slot, float start, bool reverse, const char* notice) const
+    {
+        auto t = textLayer ();
+        plate (x, y, w, h, skin::live);
+        const int left = x + 8, top = y + 27, wide = wavefile::outlineSize, high = 57, middle = top + high / 2;
+        box (left, top, wide, high, night);
+        const bool shown = slot.status == WaveFiles::ready;
+        if (shown) box (left, middle, wide, 1, 0xff2c424e);
+        const auto& info = slot.info;
+        char text[48];
+        if (notice)
+            fileName (type::AxisNo, left, y + 14, shown ? wide - 58 : wide, notice, tint[1]);
+        else if (slot.status == WaveFiles::none)
+            t.label (type::Drum, left, y + 14, wide, "No file", muted);
+        else
+        {
+            char name[wavefile::pathSize];
+            std::snprintf (name, sizeof name, "%s", wavefile::nameOf (slot.path));
+            if (wavefile::isWav (name)) name[std::strlen (name) - 4] = 0;
+            fileName (type::AxisNo, left, y + 14, shown ? wide - 58 : wide, name, shown ? cyan : tint[1]);
+        }
+        if (!shown)
+        {
+            const char *head = "Load a WAV file", *line = "FROM THE SAMPLES FOLDER";
+            if (slot.status == WaveFiles::missing) head = "Missing", line = "THE DRUM'S OWN SOUND PLAYS";
+            if (slot.status == WaveFiles::unreadable) head = "Cannot read it", line = "THE DRUM'S OWN SOUND PLAYS";
+            if (slot.status == WaveFiles::noRoom) head = "No room", line = "A KIT HOLDS 8 MB OF FILES";
+            if (slot.status == WaveFiles::waiting) head = "Not loaded yet", line = "IT LOADS WHEN THE TRACK STARTS";
+            t.label (type::Sub, left, middle - 8, wide, head, slot.status == WaveFiles::none ? white : tint[1], true);
+            t.label (type::Tiny, left, middle + 10, wide, line, muted, true);
+            fileName (type::Tiny, left, y + h - 9, wide, slot.path, muted);
+            return;
+        }
+        std::snprintf (text, sizeof text, "%.2f s", info.seconds);
+        const type::Line length (type::Row, text, false);
+        t.label (type::Row, left + wide - length.width, y + 14, length.width, text, white);
+        const int mark = std::min (wide - 1, int (start * wide));
+        for (int i = 0; i < wide; ++i)
+        {
+            const int up = info.high[i] * (high / 2 - 2) / 128, down = info.low[i] * (high / 2 - 2) / 128;
+            box (left + i, middle - up, 1, up - down + 1, i < mark ? 0xff3f5d6a : cyan);
+        }
+        // A flag stands where the sound begins and points the way it goes. Start cuts the front either way.
+        if (mark) box (left + mark, top, 1, high, muted);
+        const int flag = reverse ? wide - 1 : mark;
+        box (left + flag, top, 1, high, tint[1]);
+        box (left + (reverse ? flag - 5 : std::min (wide - 6, flag + 1)), top, 5, 5, tint[1]);
+        std::snprintf (text, sizeof text, "START %.3f S", start * info.seconds);
+        t.label (type::Tiny, left, y + h - 9, 110, text, muted);
+        const char* note = reverse ? "REVERSE" : info.cut ? "FIRST 10 S" : "";
+        const type::Line side (type::Tiny, note, false);
+        t.label (type::Tiny, left + wide - side.width, y + h - 9, side.width, note, tint[1]);
+    }
+    // One row of the list: a folder or a WAV file.
+    void entry (int x, int y, int w, int h, const char* name, bool folder, bool on, bool held) const
+    {
+        if (on || held) box (x, y + 2, w, h - 4, on ? held ? 0xff2f6477 : meter : 0xff213e4c);
+        if (on) box (x, y + 2, 3, h - 4, cyan);
+        else box (x + 8, y + h - 1, w - 16, 1, 0xff2b414d);
+        const Ink colour = on ? cyan : folder ? tint[1] : white;
+        const int cy = y + h / 2;
+        if (folder)
+        {
+            box (x + 14, cy - 6, 7, 2, colour);
+            box (x + 14, cy - 4, 17, 10, colour);
+        }
+        else
+            for (int i = 0; i < 6; ++i)
+            {
+                static constexpr int tall[] = {3, 8, 13, 6, 10, 4};
+                box (x + 14 + 3 * i, cy - tall[i] / 2, 2, tall[i], colour);
+            }
+        char text[wavefile::pathSize];
+        std::snprintf (text, sizeof text, "%s", name);
+        if (!folder) text[std::strlen (text) - 4] = 0;
+        fileName (type::AxisNo, x + 42, cy, w - 74, text, colour);
+        if (folder)
+            for (int i = 0; i < 6; ++i)
+            {
+                box (x + w - 20 + i, cy - 5 + i, 2, 1, colour);
+                box (x + w - 20 + i, cy + 5 - i, 2, 1, colour);
+            }
+    }
+    void fileList (const Editor& ed, const WaveFiles& files) const
+    {
+        using E = Editor;
+        auto t = textLayer ();
+        const auto& list = files.list;
+        box (E::split, E::subY, E::right - E::split, E::bottom - E::subY, night);
+        focus (E::split, E::listBack - E::gap - E::split);
+        char count[32] = "";
+        if (list.count) std::snprintf (count, sizeof count, "%d / %d", files.bar + 1, list.count);
+        const type::Line place (type::Row, count, false);
+        const int room = E::listBack - E::gap - E::split - 26 - place.width;
+        fileName (type::AxisNo, E::split + 9, 59, room,
+                  ed.notice ? ed.notice : !*files.where ? "Choose a folder" : WaveFiles::placeName (files.where),
+                  ed.notice ? tint[1] : cyan);
+        t.label (type::Row, E::listBack - E::gap - 9 - place.width, 60, place.width, count, muted);
+        tab (E::listBack, E::listKeyW, "Back", ed.press == E::Back, false);
+        tab (E::listCancel, E::listKeyW, "Cancel", ed.press == E::Cancel, false);
+        const int w = E::right - E::split;
+        panel (E::split, E::padTop, w, skin::live);
+        if (!list.count)
+        {
+            t.label (type::Drum, E::split, 160, w, files.readable ? "No WAV files here" : "Folder not found", white, true);
+            t.label (type::Tiny, E::split, 184, w, "PUT WAV FILES IN THE SAMPLES FOLDER ON THE STICK", muted, true);
+            return;
+        }
+        for (int r = 0; r < files.rows && files.top + r < list.count; ++r)
+        {
+            const int i = files.top + r;
+            const char* name = *files.where ? list.name (i) : WaveFiles::placeName (list.name (i));
+            entry (E::split + 3, E::padTop + r * E::listRow, w - 16, E::listRow, name, list.folder (i), i == files.bar,
+                   ed.press == E::Entry + i && !ed.dragging);
+        }
+        if (list.count > files.rows)
+        {
+            const int track = 184, size = std::max (18, track * files.rows / list.count);
+            box (E::right - 9, E::padTop + 8, 4, track, 0xff0f1c24);
+            box (E::right - 9, E::padTop + 8 + (track - size) * files.top / (list.count - files.rows), 4, size, muted);
+        }
+    }
     void inset (int x, int y, int w, int h) const
     {
         for (int j = 0; j < h; ++j)
@@ -141,8 +293,10 @@ struct Canvas : Paper
             panel (x, 43, w, skin::sub);
         textLayer ().label (type::Sub, x + 3, 59, w - 6, name, mode ? tint[1] : on ? cyan : 0xffc8d9e0, true);
     }
-    void padKey (int x, int y, int k, const char* tag, bool selected, bool flash, int model, int level) const
+    // `file`: the drum is its own file alone, so that stands in the badge instead of the circuit's model.
+    void padKey (int x, int y, int k, const char* tag, bool selected, bool flash, int model, bool file, int level) const
     {
+        const Ink mark = file ? 0xffe2eef2 : tint[model];
         auto t = textLayer ();
         char n[16];
         std::snprintf (n, sizeof n, "%02d", k + 1);
@@ -155,10 +309,10 @@ struct Canvas : Paper
         const bool active = selected && !flash;
         t.label (type::PadNo, x + 7, y + 8, 18, n, active ? 0xffb3d7df : index);
         inset (x + 37, y + 3, 23, 11);
-        t.label (type::ModelNo, x + 38, y + 8, 21, modelChoices[model], tint[model], true);
+        t.label (type::ModelNo, x + 38, y + 8, 21, file ? "WAV" : modelChoices[model], mark, true);
         if (!active) t.label (type::Pad, x + 2, y + 27, 61, tag, 0xfff5fbfc, true);
         t.label (type::Pad, x + 2, y + 26, 61, tag, active ? cyan : ink, true);
-        const Ink on = active ? tint[model] : meter, off = active ? 0xff385767 : offTrack;
+        const Ink on = active ? mark : meter, off = active ? 0xff385767 : offTrack;
         for (int i = 0; i < 13; i++)
         {
             box (x + 7 + i * 4, y + 40, 3, 2, i < level ? on : off);
@@ -246,7 +400,7 @@ struct Canvas : Paper
     }
 };
 inline uint32_t Editor::render (const sixteen_screen_surface_t& s, bool force, sixteen_screen_rect_t* dirty,
-                                uint32_t maxDirty, const std::atomic<float>* values, const HitMeter& meter)
+                                uint32_t maxDirty, const std::atomic<float>* values, const HitMeter& meter, const WaveFiles& files)
 {
     if (!maxDirty || !dirty || !s.pixels || s.stride < w || s.width != w || s.height != h) return 0;
     const bool reduced = w != width || h != height;
@@ -291,7 +445,10 @@ inline uint32_t Editor::render (const sixteen_screen_surface_t& s, bool force, s
         now.historyTime = age + 1;
         now.historyEnd = end;
     }
-    moving = hits.count && age < (group == Mixer ? 135 : Screen::span);
+    const bool wavePage = page ().bank == Wave, listing = wavePage && files.open;
+    now.wave = files.version;
+    now.press = press;
+    moving = hits.count && age < (group == Mixer || wavePage ? 135 : Screen::span);
     if (all)
     {
         c.box (0, 0, width, height, night);
@@ -310,7 +467,7 @@ inline uint32_t Editor::render (const sixteen_screen_surface_t& s, bool force, s
         c.box (278, 42, 1, 239, 0xff2c424e);
         const int n = subCount ();
         const Row sub{split, n};
-        for (int i = 0; i < n; ++i)
+        for (int i = 0; i < n && !listing; ++i)
         {
             const int x = sub.edge (i);
             const bool mode = group == Live && i == pairCount;
@@ -329,11 +486,13 @@ inline uint32_t Editor::render (const sixteen_screen_surface_t& s, bool force, s
         now.model[i] = int (value (voiceId (v, V::model)));
         now.level[i] = int (std::round (13 * (value (voiceId (v, V::level)) - silentDb) / (6 - silentDb)));
         now.flash[i] = hits.flash[i];
-        if (!all && now.flash[i] == shown.flash[i] && now.model[i] == shown.model[i] && now.level[i] == shown.level[i])
+        now.file[i] = files.slots[v].status == WaveFiles::ready && value (voiceId (v, V::waveMix)) >= 1.0f;
+        if (!all && now.flash[i] == shown.flash[i] && now.model[i] == shown.model[i] && now.file[i] == shown.file[i]
+            && now.level[i] == shown.level[i])
             continue;
         const int x = 4 + (i % 4) * padW, y = padTop + (3 - i / 4) * padH;
         const bool active = i == pad, flash = now.flash[i];
-        c.padKey (x, y, i, voiceSpecs[v].tag, active, flash, now.model[i], now.level[i]);
+        c.padKey (x, y, i, voiceSpecs[v].tag, active, flash, now.model[i], now.file[i], now.level[i]);
         if (!all) damage (x, y, 65, 47);
     }
     if (group == Mixer)
@@ -351,9 +510,34 @@ inline uint32_t Editor::render (const sixteen_screen_surface_t& s, bool force, s
             if (!all) damage (x, y, mixer.span (i % 4), cardH);
         }
     }
+    else if (listing)
+    {
+        if (all || now.wave != shown.wave || now.press != shown.press)
+        {
+            c.fileList (*this, files);
+            if (!all) damage (split, subY, right - split, bottom - subY);
+        }
+    }
     else if (group != Live)
     {
-        if (all || now.model[pad] != shown.model[pad])
+        if (wavePage)
+        {
+            const auto& slot = files.slots[voice ()];
+            if (all || now.wave != shown.wave || now.params[4] != shown.params[4] || now.params[5] != shown.params[5])
+            {
+                c.waveCard (split, padTop, waveW, controlsY - gap - padTop, slot, now.params[4], now.params[5] > 0.5f, notice);
+                if (!all) damage (split, padTop, waveW, controlsY - gap - padTop);
+            }
+            if (all || now.wave != shown.wave || now.press != shown.press)
+            {
+                static constexpr const char* labels[] = {"LOAD", "CLEAR", "PREV", "NEXT"};
+                for (int i = 0; i < 4; ++i)
+                    c.key (waveKeys.edge (i % 2), padTop + (i / 2) * (waveKeyH + gap), waveKeys.span (i % 2), waveKeyH,
+                           labels[i], i == Load || slot.status != WaveFiles::none, press == i);
+                if (!all) damage (modelX, padTop, right - modelX, 2 * waveKeyH + gap);
+            }
+        }
+        else if (all || now.model[pad] != shown.model[pad])
         {
             if (all)
             {
@@ -376,6 +560,7 @@ inline uint32_t Editor::render (const sixteen_screen_surface_t& s, bool force, s
             const char* name = p.name + (ids[i] >= voiceIdBase ? 3 : 0);
             if (page ().bank == Reverb) name += 7;
             if (page ().bank == Delay) name = i == 5 ? "To Reverb" : name + 6;
+            if (wavePage) name += 5;
             c.strip (x, y, strips.span (i % 3), i, name, p, now.params[i], drag == i);
             if (!all) damage (x, y, strips.span (i % 3), cardH);
         }
@@ -417,7 +602,7 @@ inline uint32_t Editor::render (const sixteen_screen_surface_t& s, bool force, s
             if (!all) damage (split, padTop, liveW, bottom - padTop);
         }
     }
-    if (group != Mixer)
+    if (group != Mixer && !wavePage)
     {
         const bool live = group == Live;
         if (all || shown.face != now.face)

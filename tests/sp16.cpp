@@ -9,16 +9,20 @@
 #include <sixteen/screen-v1.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
+#include <sys/stat.h>
 
 namespace
 {
 using namespace foundry;
 #define CHECK(x) do { if (!(x)) { std::fprintf (stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit (1); } } while (0)
-int wakes = 0, paints = 0, flushes = 0, marks = 0, timers = 0;
+std::atomic<int> wakes { 0 }, paints { 0 }, flushes { 0 }, marks { 0 }, timers { 0 }, callbacks { 0 };
 clap_id pageId = CLAP_INVALID_ID;
 const void* extension (const clap_host*, const char* id)
 {
@@ -38,7 +42,7 @@ const void* extension (const clap_host*, const char* id)
     return nullptr;
 }
 const clap_host host { CLAP_VERSION, nullptr, "Foundry test", "tests", "", "1", extension,
-                       [] (const clap_host*) {}, [] (const clap_host*) { ++wakes; }, [] (const clap_host*) {} };
+                       [] (const clap_host*) {}, [] (const clap_host*) { ++wakes; }, [] (const clap_host*) { ++callbacks; } };
 
 struct Inputs
 {
@@ -89,7 +93,9 @@ struct Host
     Output output;
     std::vector<float> audio[2];
     float keyPeak = 0;
-    explicit Host (const clap_plugin_factory* f)
+    bool started = false;
+    // A host that has a state to load activates the plug-in after it.
+    explicit Host (const clap_plugin_factory* f, bool run = true)
     {
         p = f->create_plugin (f, &host, "com.hdslave.foundry");
         CHECK (p && p->init (p));
@@ -98,9 +104,15 @@ struct Host
         legacy = static_cast<const sixteen_plugin_screen_v1_t*> (p->get_extension (p, SIXTEEN_EXT_SCREEN_V1));
         pages = static_cast<const clap_plugin_remote_controls*> (p->get_extension (p, CLAP_EXT_REMOTE_CONTROLS));
         CHECK (params && screen && legacy && pages);
-        CHECK (p->activate (p, 44100, 1, 64) && p->start_processing (p));
+        if (run) start();
     }
-    ~Host() { p->stop_processing (p); p->deactivate (p); p->destroy (p); }
+    ~Host() { if (started) stop(); p->destroy (p); }
+    void start (double rate = 44100)
+    {
+        CHECK (!started && p->activate (p, rate, 1, 64) && p->start_processing (p));
+        started = true;
+    }
+    void stop() { p->stop_processing (p); p->deactivate (p); started = false; }
     double get (clap_id id)
     {
         double v;
@@ -194,6 +206,25 @@ void checkHeader (const sixteen_screen_surface_t& s)
     }
     for (int x = 0; x < 320; ++x) CHECK (s.pixels[40*s.stride+x] == 0xff0c1318);
 }
+
+std::vector<uint32_t> pixels (Host& h)
+{
+    std::vector<uint32_t> image (780*285);
+    sixteen_screen_surface_t s { sizeof s, 2, image.data(), 780, 285, 780, 0, 10000 };
+    sixteen_screen_rect_t dirty {};
+    CHECK (h.screen->render (h.p, &s, true, &dirty, 1) == 1);
+    return image;
+}
+// The bass drum's WAVE page, the last of its five.
+void openWaves (Host& h)
+{
+    h.tap (35, 248);
+    h.tap (350, 20);
+    h.tap (728, 60);
+    CHECK (pageId == 0x109);
+}
+
+#include "sp16_waves.h"
 
 void selection (const clap_plugin_factory* f)
 {
@@ -371,7 +402,7 @@ void panel (const clap_plugin_factory* f, const std::string& dir)
     {
         h.tap (35+(pad%4)*69, 105+(3-pad/4)*51);
         const bool more = typeSpec (voiceSpecs[padVoice[pad]].type).slots > 6;
-        const int tabs[] = { more ? 4 : 3, 3, 2, 2, 4, 6 };
+        const int tabs[] = { more ? 5 : 4, 3, 2, 2, 4, 6 };
         for (int group = 0; group < 6; ++group)
         {
             if (group == 5 ? pad%4 != 0 : group >= 3 && pad) continue;
@@ -500,7 +531,7 @@ void performance (const clap_plugin_factory* f, const std::string& dir)
 
 // Reconstruct the host image from only the reported rectangles. It must match
 // both the retained pixels and a fresh full draw, including the final idle frame.
-void repaint (const clap_plugin_factory* f)
+void repaint (const clap_plugin_factory* f, Stick& stick)
 {
     Host h (f);
     auto* ui = h.screen;
@@ -574,8 +605,31 @@ void repaint (const clap_plugin_factory* f)
             CHECK (ui->touch (p, 0, x, y) && frame (2710) == 1);
             CHECK (ui->touch (p, 2, x, y) && frame (2720) == 1);
         }
+    // The files' page and their list.
+    stick.folder ("Samples/Draw");
+    for (int i = 0; i < 9; ++i) stick.file ("Samples/Draw/"+std::to_string (i)+".wav", wavFile (rough (5000, i)));
+    openWaves (h);
+    CHECK (frame (2800) == 1);
+    CHECK (ui->touch (p, 0, 600, 105) && frame (2810) == 1 && ui->touch (p, 2, 600, 105) && frame (2820) == 1);
+    CHECK (ui->touch (p, 0, 500, 101) && frame (2830) == 1); // the row lights up under the finger
+    CHECK (ui->touch (p, 2, 500, 101) && frame (2840) == 1); // and the folder it names opens
+    CHECK (ui->touch (p, 0, 500, 261) && frame (2850) == 1);
+    for (int y : {240, 200, 120, 150})
+    {
+        CHECK (ui->touch (p, 1, 500, y));
+        frame (2860);
+    }
+    CHECK (ui->touch (p, 2, 500, 150) && ui->selector_turn (p, 1) && frame (2870) == 1);
+    CHECK (ui->selector_push (p) && frame (2880) == 1);
+    CHECK (ui->touch (p, 0, 718, 157) && frame (2890) == 1 && ui->touch (p, 2, 718, 157) && frame (2900));
+    h.set (voiceId (0, V::waveStart), .5);
+    CHECK (frame (2910) == 2);
+    h.set (voiceId (0, V::waveMix), .5); // the card, and the drum's badge, which said WAV
+    CHECK (frame (2915) == 2);
+    h.block (64, { note (36, 9) });
+    CHECK (frame (2920) && frame (3100));
     ui->on_close (p);
-    std::puts ("Incremental pad, face, hit history, mixer and XY redraws match full frames.");
+    std::puts ("Incremental pad, face, hit history, mixer, XY and file redraws match full frames.");
 }
 
 void cuts (const clap_plugin_factory* f)
@@ -787,7 +841,8 @@ int main (int argc, char** argv)
     void* lib = dlopen (argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!lib) { std::fprintf (stderr, "%s\n", dlerror()); return 1; }
     const auto* entry = static_cast<const clap_plugin_entry*> (dlsym (lib, "clap_entry"));
-    CHECK (entry && entry->init (argv[1]));
+    Stick stick;
+    CHECK (entry && entry->init ((stick.root+"/Plugins/Foundry.clap").c_str()));
     auto* f = static_cast<const clap_plugin_factory*> (entry->get_factory (CLAP_PLUGIN_FACTORY_ID));
     CHECK (f);
     pendingEdits (f);
@@ -798,9 +853,24 @@ int main (int argc, char** argv)
     selection (f);
     panel (f, argv[2]);
     performance (f, argv[2]);
-    repaint (f);
+    repaint (f, stick);
     cuts (f);
     polyphony (f);
+    waveReplace (f, stick);
+    waveLayer (f, stick);
+    waveShape (f, stick);
+    waveCuts (f, stick);
+    waveTails (f, stick);
+    waveOldState (f);
+    waveMissing (f, stick);
+    waveRoom (f, stick);
+    waveRates (f, stick);
+    std::puts ("A drum's own file replaces it, layers with it, rings on, keeps its path when missing and its pitch at any rate.");
+    waveSwap (f, stick);
+    waveThreads (f);
+    waveAwake (f, stick);
+    wavePage (f, stick, argv[2]);
+    std::puts ("Files change while they play. The page, its list and its keys passed.");
     demo (f, argv[2]);
     entry->deinit();
     dlclose (lib);

@@ -18,6 +18,10 @@
 #include <cstring>
 #include <new>
 #include <limits>
+#ifdef FOUNDRY_SP16
+#include <memory>
+#include <utility>
+#endif
 
 namespace foundry
 {
@@ -73,6 +77,7 @@ struct Plugin
     const clap_host_state* hostState = nullptr;
     sp16::Editor editor;
     sp16::Edits edits;
+    sp16::WaveFiles files;
     std::atomic<bool> visible { false };
 #else
     const melodee_screen_host_t* hostScreen = nullptr;
@@ -291,6 +296,13 @@ const clap_plugin_params paramsExtension { paramsCount, paramsInfo, paramsValue,
 
 // State: "FNDY", a version, the number of values, then (id, value) pairs; unknown ids are skipped, missing ones keep
 // their defaults, so a state saved by another version still loads.
+#ifdef FOUNDRY_SP16
+// Behind the pairs, where other editions and older versions stop reading, the drums' files when there are any: "WAVE",
+// a version, their number, then for each its voice, a zero, the length of its path and the path below the shared
+// folder. Only the path is kept, so a file that is missing now is found again when it is back.
+constexpr char wavesTag[4] = { 'W', 'A', 'V', 'E' };
+constexpr uint32_t wavesVersion = 1;
+#endif
 constexpr char stateTag[4] = { 'F', 'N', 'D', 'Y' };
 constexpr uint32_t stateVersion = 1;
 
@@ -323,14 +335,22 @@ bool readAll (const clap_istream* s, void* data, uint64_t size)
 }
 
 // Every value at once, from the main thread (a state or a preset loaded).
+#ifdef FOUNDRY_SP16
+// `paths`: the drums' files, null for none. They are read first, so the engine takes them in one block with the values.
+void setAll (Plugin& p, const float* values, const sp16::Paths* paths = nullptr)
+{
+    finishEdit (p, false);
+    const auto waves = readWaves (p, paths);
+#else
 void setAll (Plugin& p, const float* values)
 {
-#ifdef FOUNDRY_SP16
-    finishEdit (p, false);
 #endif
     p.generation().fetch_add (1, std::memory_order_acq_rel);
     for (uint32_t i = 0; i < paramCount; ++i)
         p.values[i].store (values[i], std::memory_order_relaxed);
+#ifdef FOUNDRY_SP16
+    publishWaves (p, waves);
+#endif
     p.generation().fetch_add (1, std::memory_order_release);
     p.mainChanged.store (true, std::memory_order_release);
     p.askPaint();
@@ -338,6 +358,50 @@ void setAll (Plugin& p, const float* values)
         for (uint32_t i = 0; i < paramCount; ++i)
             p.applied[i] = values[i], p.engine.set (table().rows[i].id, values[i]);
 }
+
+#ifdef FOUNDRY_SP16
+bool saveWaves (const Plugin& p, const clap_ostream* stream)
+{
+    uint32_t header[2] = { wavesVersion, 0 };
+    for (const auto& slot : p.files.slots)
+        header[1] += *slot.path != 0;
+    if (header[1] == 0)
+        return true;
+    if (! writeAll (stream, wavesTag, 4) || ! writeAll (stream, header, sizeof (header)))
+        return false;
+    for (int v = 0; v < voiceCount; ++v)
+        if (const char* path = p.files.slots[v].path; *path)
+        {
+            const struct { uint8_t voice, zero; uint16_t length; } entry { (uint8_t) v, 0, (uint16_t) std::strlen (path) };
+            if (! writeAll (stream, &entry, sizeof (entry)) || ! writeAll (stream, path, entry.length))
+                return false;
+        }
+    return true;
+}
+// False: the section is cut off, or names something a state may not.
+bool loadWaves (const clap_istream* stream, sp16::Paths& paths)
+{
+    char tag[4] = {};
+    uint32_t header[2] = {};
+    if (! readAll (stream, tag, 4) || std::memcmp (tag, wavesTag, 4) != 0)
+        return true; // the end, or something of a later version's
+    if (! readAll (stream, header, sizeof (header)))
+        return false;
+    if (header[0] != wavesVersion)
+        return true;
+    if (header[1] > (uint32_t) voiceCount)
+        return false;
+    for (uint32_t i = 0; i < header[1]; ++i)
+    {
+        struct { uint8_t voice, zero; uint16_t length; } entry {};
+        if (! readAll (stream, &entry, sizeof (entry)) || entry.voice >= voiceCount || entry.length >= wavefile::pathSize
+            || *paths.of[entry.voice] || ! readAll (stream, paths.of[entry.voice], entry.length)
+            || ! wavefile::relativePath (paths.of[entry.voice], entry.length))
+            return false;
+    }
+    return true;
+}
+#endif
 
 bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
 {
@@ -351,7 +415,11 @@ bool stateSave (const clap_plugin* plugin, const clap_ostream* stream)
         if (! writeAll (stream, &pair, sizeof (pair)))
             return false;
     }
+#ifdef FOUNDRY_SP16
+    return saveWaves (p, stream);
+#else
     return true;
+#endif
 }
 
 bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
@@ -374,7 +442,14 @@ bool stateLoad (const clap_plugin* plugin, const clap_istream* stream)
         if (index >= 0)
             loaded[index] = clampParam (table().rows[index], pair.value);
     }
+#ifdef FOUNDRY_SP16
+    const std::unique_ptr<sp16::Paths> paths (new (std::nothrow) sp16::Paths()); // 16 KiB, too much for a stack
+    if (! paths || ! loadWaves (stream, *paths))
+        return false;
+    setAll (p, loaded, paths.get());
+#else
     setAll (p, loaded);
+#endif
 #ifdef FOUNDRY_SP16
     if (p.hostParams && p.hostParams->rescan) p.hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
 #endif
@@ -398,7 +473,7 @@ bool presetFromLocation (const clap_plugin* plugin, uint32_t kind, const char*, 
     }
     float values[paramCount]; // main thread only
     presetValuesOf (*preset, values);
-    setAll (p, values);
+    setAll (p, values); // a factory kit is a whole kit: on SP-16 it takes the drums' files away too
     if (const auto* hostParams = static_cast<const clap_host_params*> (p.host->get_extension (p.host, CLAP_EXT_PARAMS)))
         if (hostParams->rescan != nullptr)
             hostParams->rescan (p.host, CLAP_PARAM_RESCAN_VALUES);
@@ -497,6 +572,11 @@ bool pluginInit (const clap_plugin* plugin)
 void pluginDestroy (const clap_plugin* plugin)
 {
     auto* p = &of (plugin);
+#ifdef FOUNDRY_SP16
+    settleWaves (*p);
+    for (const Wave* wave : p->engine.waves)
+        wavefile::release (wave);
+#endif
     p->~Plugin();
     ::operator delete (p, std::align_val_t (64));
 }
@@ -507,12 +587,23 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
         return false;
     auto& p = of (plugin);
     p.engine.prepare (rate, maxFrames);
+#ifdef FOUNDRY_SP16
+    activateWaves (p, rate);
+#endif
     p.meter.clear();
     p.active = true;
     return true;
 }
 
+#ifdef FOUNDRY_SP16
+void pluginDeactivate (const clap_plugin* plugin)
+{
+    of (plugin).active = false;
+    settleWaves (of (plugin));
+}
+#else
 void pluginDeactivate (const clap_plugin* plugin) { of (plugin).active = false; }
+#endif
 bool pluginStart (const clap_plugin*) { return true; }
 #ifdef FOUNDRY_SP16
 // DriftOS stops a quiet plug-in and restarts it for the next tap. A tap made while it
@@ -580,9 +671,15 @@ inline bool repeatsValue (const Plugin& p, const clap_event_header* e)
     if ((generation & 1) || generation != p.generation().load (std::memory_order_relaxed))
         p.mainChanged.store (true, std::memory_order_release);
     else
+    {
         for (uint32_t i = 0; i < paramCount; ++i)
             if (snapshot[i] != p.applied[i])
                 p.applied[i] = snapshot[i], p.engine.set (table().rows[i].id, snapshot[i]);
+#ifdef FOUNDRY_SP16
+        p.engine.arriving = (1u << voiceCount) - 1; // files may have come with them
+        p.engine.handingOver = true;
+#endif
+    }
 }
 
 clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process* process)
@@ -609,6 +706,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 #endif
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
         applyPendingPreset (p);
+#ifdef FOUNDRY_SP16
+    if (p.engine.handingOver && p.engine.takeWaves() && p.host->request_callback)
+        p.host->request_callback (p.host); // to free the old file
+#endif
     // The host's transport first: notes at the block's first frame read the song's place (chance, cycles).
     updateTransport (p, process->transport);
 
@@ -666,6 +767,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     // The MPC idle gate watches only the stereo mix. Keep time running through
     // silent gaps before delayed hits, echoes and hits heard only on SC Key.
     if (!p.engine.playing && !p.engine.idle() && p.host->request_process)
+        p.host->request_process (p.host);
+#endif
+#ifdef FOUNDRY_SP16
+    if (p.engine.playingWave() && p.host->request_process)
         p.host->request_process (p.host);
 #endif
     return CLAP_PROCESS_CONTINUE;
@@ -747,6 +852,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
 void pluginMainThread (const clap_plugin* plugin)
 {
 #ifdef FOUNDRY_SP16
+    collectWaves (of (plugin));
     wakeEditor (of (plugin));
 #else
     (void) plugin;
@@ -822,8 +928,11 @@ const clap_preset_discovery_provider* presetFactoryCreate (const clap_preset_dis
 
 const clap_preset_discovery_factory presetFactory { presetFactoryCount, presetFactoryDescriptor, presetFactoryCreate };
 
-bool entryInit (const char*)
+bool entryInit ([[maybe_unused]] const char* path)
 {
+#ifdef FOUNDRY_SP16
+    sp16::WaveFiles::setRoot (path);
+#endif
     (void) table(); // the parameter table, built here rather than on the audio thread
     return true;
 }

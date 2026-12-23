@@ -1,6 +1,6 @@
 # hdslave Foundry
 
-**Current release 0.7.2** with SP-16 build 0.7.2-sp16.4. The SP-16 build lets repeated hits on a drum ring together with Choke off. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
+**Current release 0.7.2** with SP-16 build 0.7.2-sp16.4. SP-16 build 0.8.0-sp16.1 is next: a drum can play a WAV file of your own. The released SP-16 build lets repeated hits on a drum ring together with Choke off. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
 
 > **Work in progress.**
 
@@ -27,7 +27,8 @@ The chrome face reacts to the drum and velocity of each strike. Every pad shows 
 Touch anywhere on a silver card and drag **up or right** to increase the value, **down or left** to decrease it. The card stays selected until you lift your finger.
 The same gesture works on each **MIX** cell and either **LIVE** readout. Drag the XY pad below the readouts to adjust both controls together.
 For [live rolls](docs/control-guides/sp16/README.md#live-rolls-with-the-touchstrip), use **SCALE** and set the strip to **REPEAT**. DriftOS supplies the grid and rate changes. Independent rolls on multiple pads need DriftOS 0.0.6-alpha or newer.
-The SP-16 build shares the voice engine, twelve kits, 709 parameter IDs and state format with the other editions.
+In 0.8.0, each drum can also play [a WAV file from the stick](docs/control-guides/sp16/README.md#load-your-own-wav-files), layered with its synth sound or in place of it.
+The SP-16 build shares the voice engine, twelve kits, 709 parameter IDs and state format with the other editions. It adds six parameters to each drum for that file, 805 in all. The other editions skip them when they open an SP-16 state.
 
 [Install, pad mapping and controls](docs/control-guides/sp16/README.md) · [Build and verify the SP-16 ZIP](#build-for-sp-16)
 
@@ -483,7 +484,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Build `0.7.2-sp16.4` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Build `0.8.0-sp16.1` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -493,7 +494,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-neon-parity sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.7.2-sp16.4-SP-16.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.8.0-sp16.1-SP-16.zip
 ```
 
 The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
@@ -727,6 +728,7 @@ The ARMv7 binaries used for the comparisons have these SHA-256 digests.
 | `0.7.2-sp16.2` | `cafca4b64326ffcbd42613a7cac573d08930daf186147e8faadac3978e154097` |
 | `0.7.2-sp16.3` | `7737b17818b07eef213eb919853887e39477392849bf15ae656508b73498ddc9` |
 | `0.7.2-sp16.4` | `1cea13759e565b2addea7b39ff38ae954c4b70fd2fd6a1480f4361ecc38423a9` |
+| `0.8.0-sp16.1` | `a8f257b1b19246f08d575aaac8b575b63bd4786a29d1c6dc7a2aab87ef0620ca` |
 
 #### Independent drum tails in 0.7.2-sp16.4
 
@@ -764,6 +766,31 @@ Repeated-hit scenes pay for the additional tail voices: the dense scenes
 peak around 524,000 guest instructions, up from about 283,000. Physical SP-16
 timing and listening remain pending.
 
+#### WAV files on the drums in 0.8.0-sp16.1
+
+A drum without a file sounds as it did: none of the 97 standard and 106 DriftOS renders moved, and
+the twelve factory kits saved by 0.7.2-sp16.4 play the same samples in both builds. The desktop and
+MPC Sample builds do not compile the feature and are the same bytes with and without it.
+
+These are Cortex-A9 QEMU guest instructions per 64-frame process call at 44.1 kHz, in DriftOS audio
+mode, over 344 callbacks. The files are 1.5 seconds of noise on each of the sixteen drums.
+
+| Scene | 0.7.2-sp16.4 mean / peak | 0.8.0-sp16.1 mean / peak |
+| --- | ---: | ---: |
+| Silent, no files | 1,454.0 / 1,454 | 1,472.0 / 1,472 |
+| Four-drum beat, no files | 59,469.7 / 86,091 | 59,189.4 / 85,311 |
+| One 16-pad strike, no files | 124,424.8 / 187,450 | 124,208.7 / 187,311 |
+| 16 pads every 62 ms, no files | 316,081.7 / 359,553 | 315,517.6 / 359,453 |
+| Four-drum beat, files alone | | 19,182.6 / 30,289 |
+| One 16-pad strike, files alone | | 44,618.5 / 64,118 |
+| 16 pads every 62 ms, files alone | | 92,883.3 / 130,274 |
+| 16 pads every 62 ms, files alone and tuned | | 130,168.6 / 167,970 |
+| 16 pads every 62 ms, tuned files over the synth | | 382,663.1 / 435,343 |
+
+A file on its own costs less than the circuit it replaces. Layered with the circuit it adds about a
+fifth to the densest scene. The counts leave out reading a file, which happens on the host's main
+thread. Physical SP-16 timing, load times and listening remain pending.
+
 `make sp16-test` checks all 97 normal ARM renders and runs six targeted checks with
 DriftOS's rounding and flush settings.
 
@@ -795,9 +822,12 @@ The [SP-16 wordmark](assets/sp16/foundry.svg) is drawn with paths. The build pac
 node -e "require('sharp')('assets/sp16/foundry.svg').flatten({background:'#0c1318'}).removeAlpha().resize(320,40).png().toFile('assets/sp16/foundry.png')"
 ```
 
-The ARM tests check four-way drags across all 172 encoder pages, 96 mixer cells and eight LIVE readouts. They also exercise four XY pairs, interrupted gestures, preset changes and note choking.
+The ARM tests check four-way drags across all 188 encoder pages, 96 mixer cells and eight LIVE readouts. They also exercise four XY pairs, interrupted gestures, preset changes and note choking.
 Rendering tests check panel margins, card colours and incremental redraws at the edges of the XY pad. They write panel captures
-and `Foundry-demo.wav` under `build/sp16/`. The ARMv7-A build keeps its 97 default-mode hashes in
+and `Foundry-demo.wav` under `build/sp16/`. The WAV file tests make a stick in a temporary folder and check the sound of
+every format, the hand-over while the drums play, saved states with missing files, and the WAVE page by touch and selector.
+`make sp16-sanitize` runs all of these under AddressSanitizer and UBSan, and `make sanitize` gives the file reader cut and
+damaged files. The ARMv7-A build keeps its 97 default-mode hashes in
 `tests/fingerprint-sp16.txt` and its 106 DriftOS hashes in `tests/fingerprint-sp16-driftos.txt`. The MPC has its own reference hashes. See [Audio checks](#audio-checks) for the changes in 0.7.1.
 
 For the independent [conformance checker](https://github.com/hdslave/sp16plugins/tree/main/conformance), mount that SDK at
@@ -809,7 +839,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.7.2-sp16.4-SP-16.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.8.0-sp16.1-SP-16.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.

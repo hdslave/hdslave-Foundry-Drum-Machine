@@ -39,6 +39,7 @@ void finishEdit (Plugin& p, bool mark = true)
         for (int axis = 0; axis < 2; ++axis) editValue (p, axis, ed.home[axis], true);
     ed.drag = -1;
     ed.down = false;
+    ed.press = ed.nothing;
     auto& q = p.edits;
     if (!q.open) return;
     for (unsigned i = 0; i < q.open; ++i) q.push (q.ids[i], CLAP_EVENT_PARAM_GESTURE_END);
@@ -58,6 +59,224 @@ void preview (Plugin& p)
 }
 Plugin& instance (const void* raw) { return of (static_cast<const clap_plugin*> (raw)); }
 
+// The drums' own files. The main thread reads and frees them, and the engine takes them over between two blocks.
+void collectWaves (Plugin& p)
+{
+    for (auto& done : p.engine.retired)
+        wavefile::release (done.exchange (nullptr, std::memory_order_acquire));
+}
+// A drum's next file, null for none. While the plug-in runs, `mainChanged` tells the engine to look.
+void publishWave (Plugin& p, int v, const Wave* wave)
+{
+    auto& e = p.engine;
+    if (p.active)
+        wavefile::release (e.pending[v].exchange (wave ? wave : &noWave, std::memory_order_acq_rel));
+    else
+        wavefile::release (std::exchange (e.waves[v], wave));
+}
+// With the audio thread at rest: what was on its way arrives, and nothing plays any more.
+void settleWaves (Plugin& p)
+{
+    auto& e = p.engine;
+    collectWaves (p);
+    for (auto& voice : e.voices) voice.file.stop();
+    e.arriving = e.loaded = 0;
+    e.handingOver = false;
+    for (int v = 0; v < voiceCount; ++v)
+    {
+        wavefile::release (std::exchange (e.leaving[v], nullptr));
+        if (const Wave* next = e.pending[v].exchange (nullptr, std::memory_order_acquire))
+            wavefile::release (std::exchange (e.waves[v], next == &noWave ? nullptr : next));
+        if (e.waves[v]) e.loaded |= 1u << v;
+    }
+}
+// Before the first block: every file the state names is read, or known to be missing.
+void activateWaves (Plugin& p, double rate)
+{
+    using sp16::WaveFiles;
+    auto& f = p.files;
+    const bool moved = f.rate != rate;
+    f.rate = rate;
+    for (int v = 0; moved && v < voiceCount; ++v)
+        if (f.slots[v].status == WaveFiles::ready)
+            publishWave (p, v, nullptr), f.slots[v].status = WaveFiles::waiting;
+    for (int v = 0; v < voiceCount; ++v)
+        if (auto& slot = f.slots[v]; *slot.path && slot.status != WaveFiles::ready)
+        {
+            slot.status = f.read (slot.path, v, slot.info);
+            publishWave (p, v, slot.info.wave);
+        }
+    f.resampler = {};
+    ++f.version;
+    settleWaves (p);
+}
+
+// A state's or a kit's files, read here and published with its values. A drum whose file has not changed keeps it.
+struct WaveChange { const Wave* wave[voiceCount] {}; bool moved[voiceCount] {}; };
+WaveChange readWaves (Plugin& p, const sp16::Paths* paths)
+{
+    using sp16::WaveFiles;
+    WaveChange change;
+    auto& f = p.files;
+    collectWaves (p);
+    auto path = [paths] (int v) { return paths ? paths->of[v] : ""; };
+    for (int v = 0; v < voiceCount; ++v)
+    {
+        auto& slot = f.slots[v];
+        change.moved[v] = std::strcmp (slot.path, path (v)) != 0 || (*slot.path && !f.current (slot));
+        if (!change.moved[v]) continue;
+        std::snprintf (slot.path, sizeof slot.path, "%s", path (v));
+        slot.status = *slot.path ? WaveFiles::waiting : WaveFiles::none;
+        slot.info = {};
+    }
+    for (int v = 0; p.active && v < voiceCount; ++v)
+        if (auto& slot = f.slots[v]; change.moved[v] && *slot.path)
+        {
+            slot.status = f.read (slot.path, v, slot.info);
+            change.wave[v] = slot.info.wave;
+        }
+    f.resampler = {};
+    ++f.version;
+    return change;
+}
+void publishWaves (Plugin& p, const WaveChange& change)
+{
+    for (int v = 0; v < voiceCount; ++v)
+        if (change.moved[v]) publishWave (p, v, change.wave[v]);
+}
+
+void filesChanged (Plugin& p)
+{
+    ++p.files.version;
+    p.mainChanged.store (true, std::memory_order_release);
+    if (p.hostState && p.hostState->mark_dirty) p.hostState->mark_dirty (p.host);
+    wakeEditor (p);
+}
+// Puts the file at `path` in the drum on show. One that cannot be used changes nothing but the page's notice.
+bool loadFile (Plugin& p, const char* path)
+{
+    using sp16::WaveFiles;
+    auto& ed = p.editor;
+    auto& f = p.files;
+    const int v = ed.voice();
+    collectWaves (p);
+    wavefile::Loaded info;
+    const auto status = p.active ? f.read (path, v, info) : WaveFiles::waiting;
+    ed.notice = status == WaveFiles::missing ? "That file is gone" : status == WaveFiles::unreadable ? "Not a WAV it can play"
+              : status == WaveFiles::noRoom ? "No room, a kit holds 8 MB" : nullptr;
+    if (ed.notice)
+    {
+        ++f.version;
+        return false;
+    }
+    auto& slot = f.slots[v];
+    if (path != slot.path) std::snprintf (slot.path, sizeof slot.path, "%s", path);
+    slot.status = status;
+    slot.info = info;
+    publishWave (p, v, info.wave);
+    // The first file replaces the drum's own sound, so it is heard. From then on Mix is the player's.
+    const auto mix = voiceId (v, V::waveMix);
+    if (p.values[paramIndex (mix)].load (std::memory_order_relaxed) == 0.0f && p.edits.begin (p.values, mix))
+    {
+        editValue (p, 0, 1.0f, true);
+        finishEdit (p);
+    }
+    filesChanged (p);
+    if (ed.play) preview (p);
+    return true;
+}
+void clearFile (Plugin& p)
+{
+    const int v = p.editor.voice();
+    if (p.files.slots[v].status == sp16::WaveFiles::none) return;
+    collectWaves (p);
+    p.files.slots[v] = {};
+    publishWave (p, v, nullptr);
+    filesChanged (p);
+}
+// The next file in the drum's folder, or the one before. Files it cannot play are passed over.
+void stepFile (Plugin& p, int by)
+{
+    char folder[wavefile::pathSize], path[wavefile::pathSize], place[2 * wavefile::pathSize];
+    std::snprintf (folder, sizeof folder, "%s", p.files.slots[p.editor.voice()].path);
+    char* name = std::strrchr (folder, '/');
+    if (!name) return;
+    *name++ = 0;
+    wavefile::Listing list;
+    if (!p.files.full (place, folder) || !list.read (place) || list.step (name, by) < 0)
+    {
+        p.editor.notice = "No files in its folder";
+        ++p.files.version;
+        return;
+    }
+    for (int tries = 1; tries <= 16; ++tries)
+    {
+        const char* next = list.name (list.step (name, tries * by));
+        const int n = std::snprintf (path, sizeof path, "%s/%s", folder, next);
+        if (std::strcmp (next, name) == 0 || n < 0 || (size_t) n >= sizeof path) return;
+        if (loadFile (p, path)) return;
+    }
+}
+// The row under the bar: a folder opens, a file goes into the drum.
+void chooseRow (Plugin& p)
+{
+    auto& f = p.files;
+    char path[wavefile::pathSize];
+    if (!f.chosen (path)) return;
+    if (f.list.folder (f.bar)) f.show (path);
+    else if (loadFile (p, path)) f.close();
+}
+void leaveList (Plugin& p)
+{
+    if (p.files.open) p.files.close();
+    p.editor.notice = nullptr;
+    p.editor.full = true;
+}
+int waveTarget (const Plugin& p, int x, int y)
+{
+    using E = sp16::Editor;
+    if (x < E::split) return E::nothing;
+    const auto& f = p.files;
+    if (!f.open)
+    {
+        if (x < E::modelX || y < E::padTop || y >= E::controlsY) return E::nothing;
+        return E::waveKeys.slot (x) + 2 * std::min (1, (y - E::padTop) / (E::waveKeyH + E::gap));
+    }
+    if (y < E::padTop) return x >= E::listCancel ? E::Cancel : x >= E::listBack ? E::Back : E::nothing;
+    const int row = f.top + (y - E::padTop) / E::listRow;
+    if (row >= f.list.count || row >= f.top + f.rows) return E::nothing;
+    return E::Entry + row;
+}
+// A key or a row acts when the finger lifts, on the one it came down on. A finger drifts, so up to `listTurn` pixels
+// away still counts. Further up or down it turns the list.
+void movePress (Plugin& p, int x, int y, bool up)
+{
+    using E = sp16::Editor;
+    auto& ed = p.editor;
+    auto& f = p.files;
+    const int dx = x - ed.originX, dy = ed.originY - y, press = ed.press;
+    if (press >= E::Entry && std::abs (dy) > E::listTurn && !ed.dragging) ed.dragging = true, ++f.version;
+    if (ed.dragging) f.scroll (ed.pressTop + (dy + (dy < 0 ? -E::listRow : E::listRow) / 2) / E::listRow);
+    if (!up) return;
+    const bool tap = !ed.dragging && (waveTarget (p, x, y) == press || std::max (std::abs (dx), std::abs (dy)) <= E::listTurn);
+    ed.press = E::nothing;
+    ed.down = ed.dragging = false;
+    if (!tap) return;
+    switch (press)
+    {
+        case E::Load: f.browse (ed.voice()); ed.full = true; break;
+        case E::Clear: clearFile (p); break;
+        case E::Previous: stepFile (p, -1); break;
+        case E::Next: stepFile (p, 1); break;
+        case E::Back: if (!f.back()) leaveList (p); break;
+        case E::Cancel: leaveList (p); break;
+        default:
+            if (press - E::Entry != f.bar) f.moveBar (press - E::Entry);
+            else chooseRow (p);
+            if (!f.open) ed.full = true;
+    }
+}
+
 const clap_plugin_remote_controls remoteControls {
     [] (const clap_plugin*) -> uint32_t { return sp16::pages.second; },
     [] (const clap_plugin*, uint32_t i, clap_remote_controls_page* page) {
@@ -67,7 +286,7 @@ const clap_plugin_remote_controls remoteControls {
         page->page_id = layout.pageId();
         layout.title (page->page_name, sizeof page->page_name);
         std::snprintf (page->section_name, sizeof page->section_name, "%s",
-                       layout.isMix() ? "Mixer" : layout.bank < sp16::Master ? voiceSpecs[layout.voice()].name : "Kit & FX");
+                       layout.isMix() ? "Mixer" : layout.isVoice() ? voiceSpecs[layout.voice()].name : "Kit & FX");
         const auto ids = layout.ids();
         std::copy (ids.begin(), ids.end(), page->param_ids);
         page->param_ids[6] = page->param_ids[7] = CLAP_INVALID_ID;
@@ -90,6 +309,8 @@ void closeScreen (const void* raw)
     ed.timer = CLAP_INVALID_ID;
     ed.moving = false;
     ed.smallCanvas.reset();
+    leaveList (p);
+    p.files.resampler = {};
 }
 void openScreen (const void* raw, uint16_t w, uint16_t h)
 {
@@ -120,7 +341,7 @@ uint32_t renderScreen (const void* raw, const sixteen_screen_surface_t* surface,
     auto& p = instance (raw);
     p.paintPending.exchange (false, std::memory_order_acq_rel);
     auto& ed = p.editor;
-    uint32_t n = ed.render (*surface, force, rects, maxDirty, p.values, p.meter);
+    uint32_t n = ed.render (*surface, force, rects, maxDirty, p.values, p.meter, p.files);
     if (ed.timer == CLAP_INVALID_ID && ed.moving) p.askPaint();
     return n;
 }
@@ -129,11 +350,29 @@ bool turn (const void* raw, int32_t delta)
     if (!delta) return false;
     auto& p = instance (raw);
     finishEdit (p);
+    p.editor.notice = nullptr;
+    if (p.files.open)
+    {
+        p.files.moveBar (p.files.bar + delta);
+        return true;
+    }
     p.editor.select ((p.editor.pad + delta%voiceCount + voiceCount) % voiceCount);
     suggest (p);
     return true;
 }
-bool pushSelector (const void* raw) { preview (instance (raw)); return true; }
+bool pushSelector (const void* raw)
+{
+    auto& p = instance (raw);
+    if (!p.files.open)
+    {
+        preview (p);
+        return true;
+    }
+    p.editor.notice = nullptr;
+    chooseRow (p);
+    if (!p.files.open) p.editor.full = true;
+    return true;
+}
 
 bool touch (const void* raw, int32_t phase, int32_t sx, int32_t sy)
 {
@@ -148,6 +387,8 @@ bool touch (const void* raw, int32_t phase, int32_t sx, int32_t sy)
     {
         finishEdit (p);
         ed.originX = x; ed.originY = y; ed.direction = 0;
+        if (ed.notice)
+            ed.notice = nullptr, ++p.files.version;
         // Keep the touched slot for the entire stroke, even after leaving its bounds.
         auto grab = [&] (int slot) {
             if (!p.edits.begin (p.values, ed.page().ids()[slot])) return false;
@@ -158,6 +399,7 @@ bool touch (const void* raw, int32_t phase, int32_t sx, int32_t sy)
         if (y < E::subY)
         {
             if (x < E::tabsX) return false;
+            leaveList (p);
             ed.group = E::tabs.slot (x);
             ed.full = true;
             suggest (p);
@@ -177,6 +419,13 @@ bool touch (const void* raw, int32_t phase, int32_t sx, int32_t sy)
                 if (ed.play) preview (p);
                 suggest (p);
             }
+        }
+        else if (p.files.open || (ed.page().bank == sp16::Wave && y >= E::padTop && y < E::controlsY))
+        {
+            ed.press = waveTarget (p, x, y);
+            if (ed.press == E::nothing) return false;
+            ed.pressTop = p.files.top;
+            ed.dragging = false;
         }
         else if (y < E::padTop)
         {
@@ -229,6 +478,11 @@ bool touch (const void* raw, int32_t phase, int32_t sx, int32_t sy)
         ed.down = true;
     }
     if (!ed.down) return false;
+    if (ed.press != E::nothing)
+    {
+        movePress (p, x, y, up);
+        return true;
+    }
     if (ed.drag == E::xyDrag)
     {
         if (!up || !ed.spring)

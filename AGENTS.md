@@ -23,7 +23,7 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
 - `tools/bench.sh` counts the instructions of a 128-frame block with callgrind. A block is about 4.8 M cycles on one of the MPC's Cortex-A55 cores.
 - Check the build's own exit code: `./build.sh | grep …` hides a failure.
 
-- For SP-16 work, use `make sp16-test` in the SP-16 toolchain and check the unit binary and ZIP with sp16plugins. Keep `tests/fingerprint-sp16.txt` separate from the MPC hashes. Package only the ARMv7 binary with `tools/package-sp16.sh`. The preview uses ARM64.
+- For SP-16 work, use `make sp16-test` in the SP-16 toolchain and check the unit binary and ZIP with sp16plugins. `make sp16-sanitize` runs the same tests under AddressSanitizer and UBSan. Keep `tests/fingerprint-sp16.txt` separate from the MPC hashes. Package only the ARMv7 binary with `tools/package-sp16.sh`. The preview uses ARM64.
 
 ## Rules
 
@@ -49,6 +49,10 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
   - The pad layout comes from `padVoice[]` in `src/params.h`.
   - Tests address voices with `padKey(v)`.
 - **Parameter ids.** The kit's are 0-63. Voice v's are at 64 + 64v + offset; slots past 8 are at `V::slot8`. Every voice block is a multiple of three and starts with its Level.
+- **The drums' own files** (SP-16 edition only, `V::waveMix` on). The other editions must build to the same bytes with and without them.
+  - `src/wave_file.h` reads and lists files on the host's main thread and never writes to the stick. `src/wave.h` plays one inside a `Voice`. The engine takes a file over in `takeWaves()` and hands the old one back through `retired`; the audio thread never opens, allocates or frees.
+  - The state names files by their path below the shared folder, in a `WAVE` section after the parameter pairs that is written only when a drum has a file. A missing file loads, keeps its path and leaves the synth drum playing.
+  - A drum with no file costs nothing and renders the same bits as before. `tests/sp16_waves.h` and `tests/wave_file.cpp` cover all of this.
 - **Drum map.** `drumMapJson` in `src/foundry.cpp` tells hdslaveOS to play the pads as drums (notes 36-51). The SP-16 build leaves it out: DriftOS sets the pads itself, and `clap.note-name` names their keys.
 - **Side-chain key.** A second stereo output port, "SC Key", carries the SC Source voice before its Level. hdslaveOS keys its master compressor from it.
 - **Reference recordings** used for fitting stay in ignored `build/ref/`: never commit them.

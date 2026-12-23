@@ -5,6 +5,7 @@
 #                   (tests/fingerprint.cpp: the output to the bit, against tests/fingerprint.txt)
 #   make bench      build/bench: renders busy patterns; tools/bench.sh counts its instructions
 #   make sanitize   the tests and fingerprint scenarios under AddressSanitizer and UBSan (build/asan)
+#   make sp16-test  the SP-16 edition's tests on an emulated Cortex-A9; sp16-sanitize runs them under the sanitizers
 CXX ?= g++
 OUT := build
 .DEFAULT_GOAL := all
@@ -61,16 +62,19 @@ bench: $(OUT)/bench
 # leak or undefined behaviour stops it. The fingerprints' hashes hold only for the release flags, so a mismatch
 # there (exit 1) is expected; a sanitizer's report aborts instead (abort_on_error for both, so UBSan's is not an exit 1).
 SAN := -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g1
+SAN_RUN := ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1
 sanitize: $(OUT)/screen-art.h
 	@mkdir -p $(OUT)/asan
 	$(CXX) $(subst -O3,-O1,$(CXXFLAGS)) $(SAN) $(SOURCES) -shared -Wl,--version-script=src/exports.map -o $(OUT)/asan/Foundry.clap
 	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include tests/host.cpp -ldl -o $(OUT)/asan/host
 	$(CXX) -std=c++17 -O1 $(SAN) -Ithird_party/clap/include tests/fingerprint.cpp -ldl -o $(OUT)/asan/fingerprint
-	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/host $(OUT)/asan/Foundry.clap $(OUT)/asan
-	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 $(OUT)/asan/fingerprint $(OUT)/asan/Foundry.clap --audio
-	@ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:abort_on_error=1 \
+	$(SAN_RUN) $(OUT)/asan/host $(OUT)/asan/Foundry.clap $(OUT)/asan
+	$(SAN_RUN) $(OUT)/asan/fingerprint $(OUT)/asan/Foundry.clap --audio
+	@$(SAN_RUN) \
 	    $(OUT)/asan/fingerprint $(OUT)/asan/Foundry.clap tests/fingerprint.txt > $(OUT)/asan/fingerprint.log 2>&1; \
 	    rc=$$?; if [ $$rc -gt 1 ]; then cat $(OUT)/asan/fingerprint.log; exit $$rc; fi; echo "sanitize: every fingerprint scenario ran clean"
+	$(CXX) $(WAVE_TEST_FLAGS) -O1 $(SAN) tests/wave_file.cpp -o $(OUT)/asan/wave-file
+	$(SAN_RUN) $(OUT)/asan/wave-file
 
 clean:
 	rm -rf $(OUT)
@@ -78,13 +82,15 @@ clean:
 # SP-16. Bake the art with the build machine's compiler, then cross-compile the plug-in.
 SP16_CXX ?= arm-linux-gnueabi-g++
 SP16_OPT := -O3 -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=softfp -ffp-contract=fast -fno-math-errno -fno-trapping-math
-SP16_FLAGS := -DFOUNDRY_SP16 -DFOUNDRY_VERSION='"0.7.2-sp16.4"' -Ithird_party/sp16plugins
+SP16_FLAGS := -DFOUNDRY_SP16 -D_FILE_OFFSET_BITS=64 -DFOUNDRY_VERSION='"0.8.0-sp16.1"' -Ithird_party/sp16plugins
 SP16_FONTS := assets/fonts/BarlowCondensed-BoldItalic.ttf assets/fonts/Barlow-SemiBold.ttf
 SP16_HEADERS := $(HEADERS) $(OUT)/sp16-art.h $(wildcard third_party/sp16plugins/sixteen/*.h)
 SP16_RUN ?= qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot
 SP16_TEST_FLAGS := -std=c++17 -O2 $(WARN) -Wno-psabi -Ithird_party/clap/include -Ithird_party/sp16plugins
+# The reader of the drums' own files, tested without the plug-in around it.
+WAVE_TEST_FLAGS := -std=c++17 $(WARN) -DFOUNDRY_SP16 -D_FILE_OFFSET_BITS=64 -Isrc
 
-.PHONY: sp16 sp16-preview sp16-test sp16-driftos-check sp16-neon-parity
+.PHONY: sp16 sp16-preview sp16-test sp16-driftos-check sp16-neon-parity sp16-sanitize
 sp16: $(OUT)/Foundry-sp16.clap
 sp16-preview: $(OUT)/preview/data/driftos/Plugins/Foundry.clap
 
@@ -106,9 +112,13 @@ $(OUT)/sp16-fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h tes
 	@mkdir -p $(OUT)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) $< -static-libstdc++ -static-libgcc -ldl -o $@
 
-$(OUT)/sp16-host: tests/sp16.cpp tests/wav.h src/params.h src/sp16.h src/screen.h $(OUT)/screen-art.h $(OUT)/sp16-art.h Makefile
+$(OUT)/sp16-host: tests/sp16.cpp tests/sp16_waves.h tests/wav.h $(SP16_HEADERS) Makefile
 	@mkdir -p $(OUT)
-	$(SP16_CXX) $(SP16_TEST_FLAGS) -I$(OUT) $< -static-libstdc++ -static-libgcc -ldl -o $@
+	$(SP16_CXX) $(SP16_TEST_FLAGS) -DFOUNDRY_SP16 -D_FILE_OFFSET_BITS=64 -I$(OUT) $< -static-libstdc++ -static-libgcc -pthread -ldl -o $@
+
+$(OUT)/sp16-wave-file: tests/wave_file.cpp src/wave_file.h src/wave.h src/dsp.h src/params.h Makefile
+	@mkdir -p $(OUT)
+	$(SP16_CXX) $(SP16_OPT) $(WAVE_TEST_FLAGS) -Wno-psabi $< -static-libstdc++ -static-libgcc -o $@
 
 # The same unit build without NEON runs the plain code shared with the MPC edition.
 $(OUT)/Foundry-sp16-vfp.clap: $(SOURCES) $(SP16_HEADERS) src/exports.map Makefile
@@ -126,9 +136,17 @@ sp16-neon-parity: sp16-driftos-check $(OUT)/Foundry-sp16-vfp.clap
 	cmp $(OUT)/sp16/neon-parity-vfp.txt $(OUT)/sp16/neon-parity-neon.txt
 	@echo "SP-16 NEON parity: $$(wc -l < $(OUT)/sp16/neon-parity-neon.txt) renders match the build without NEON"
 
-sp16-test: sp16 sp16-driftos-check $(OUT)/sp16-host
+# The SP-16 edition and its tests under the same sanitizers as `make sanitize`, built for the machine that runs them.
+sp16-sanitize: $(SP16_HEADERS)
+	@mkdir -p $(OUT)/asan/sp16
+	$(CXX) $(subst $(OPT),-O1,$(CXXFLAGS)) $(SP16_FLAGS) $(SAN) $(SOURCES) -shared -Wl,--version-script=src/exports.map -o $(OUT)/asan/Foundry-sp16.clap
+	$(CXX) $(subst -O2,-O1,$(SP16_TEST_FLAGS)) -DFOUNDRY_SP16 $(SAN) -I$(OUT) tests/sp16.cpp -pthread -ldl -o $(OUT)/asan/sp16-host
+	$(SAN_RUN) $(OUT)/asan/sp16-host $(OUT)/asan/Foundry-sp16.clap $(OUT)/asan/sp16
+
+sp16-test: sp16 sp16-driftos-check $(OUT)/sp16-host $(OUT)/sp16-wave-file
 	@mkdir -p $(OUT)/sp16
 	sp16-check-glibc $(OUT)/Foundry-sp16.clap
+	$(SP16_RUN) $(OUT)/sp16-wave-file
 	$(SP16_RUN) $(OUT)/sp16-host $(OUT)/Foundry-sp16.clap $(OUT)/sp16
 	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap --audio
 	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap --sp16-neon

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "screen.h"
+#include "sp16_waves.h"
 #include <clap/clap.h>
 #include <sixteen/screen.h>
 #include <sixteen/screen-v1.h>
@@ -12,12 +13,12 @@ namespace foundry::sp16
 {
 enum Group { Voice, Shape, Rhythm, Kit, Effects, Mixer, Live, groups };
 inline constexpr const char* titles[] = { "VOICE", "SHAPE", "RHYTHM", "KIT", "FX", "MIX", "LIVE" };
-enum Bank { Basic, CircuitA, CircuitB, Amp, Filter, Bend, Sends, Steps, Lfo, Master, Map, Reverb, Delay, Comp, Bus, MixLevel, MixPan, MixTune, MixDecay, MixReverb, MixDelay, banks };
+enum Bank { Basic, CircuitA, CircuitB, Amp, Filter, Bend, Sends, Steps, Lfo, Master, Map, Reverb, Delay, Comp, Bus, MixLevel, MixPan, MixTune, MixDecay, MixReverb, MixDelay, Wave, banks };
 inline constexpr const char* names[] = {
     "Main", "Circuit A", "Circuit B", "Amp", "Filter", "Bend", "Sends", "Steps", "LFO",
-    "Master", "Mapping", "Reverb", "Delay", "Comp", "Bus", "Level", "Pan", "Tune", "Decay", "Reverb", "Delay"
+    "Master", "Mapping", "Reverb", "Delay", "Comp", "Bus", "Level", "Pan", "Tune", "Decay", "Reverb", "Delay", "Wave"
 };
-inline constexpr int first[] = { Basic, Filter, Steps, Master, Reverb, MixLevel, banks };
+inline constexpr int first[] = { Basic, Filter, Steps, Master, Reverb, MixLevel, Wave }; // Wave is Voice's last tab
 inline constexpr unsigned mixOffsets[] = { V::level, V::pan, V::tune, V::decay, V::reverb, V::delay };
 
 // Each XY mode follows an existing encoder page. X and Y index its six slots.
@@ -33,18 +34,19 @@ struct Page
     int voice() const { return padVoice[pad]; }
     int slots() const { return typeSpec (voiceSpecs[voice()].type).slots; }
     bool available() const { return bank != CircuitB || slots() > 6; }
-    bool isMix() const { return bank >= MixLevel; }
+    bool isMix() const { return bank >= MixLevel && bank <= MixDelay; }
+    bool isVoice() const { return bank < Master || bank == Wave; }
     clap_id mixId (int index) const { return voiceId (padVoice[index], mixOffsets[bank-MixLevel]); }
     clap_id pageId() const
     {
         if (isMix()) return 0x200 + (bank-MixLevel)*4 + pad/4;
-        return bank < Master ? 0x100 + pad * 16 + bank : bank;
+        return isVoice() ? 0x100 + pad * 16 + (bank == Wave ? Master : bank) : bank; // a pad's tenth id was free
     }
     void title (char* text, size_t n) const
     {
         static constexpr const char* rows[] = { "01-04", "05-08", "09-12", "13-16" };
         if (isMix()) std::snprintf (text, n, "%s %s", names[bank], rows[pad/4]);
-        else if (bank < Master) std::snprintf (text, n, "%s %s", voiceSpecs[voice()].tag, names[bank]);
+        else if (isVoice()) std::snprintf (text, n, "%s %s", voiceSpecs[voice()].tag, names[bank]);
         else std::snprintf (text, n, "%s", names[bank]);
     }
 
@@ -78,6 +80,7 @@ struct Page
             case Sends: row = { reverb, delay, duck, link, choke, muteDecay }; break;
             case Steps: row = { prob, cycle, subStep, flam, nudge, accent }; break;
             case Lfo: row = { lfoTarget, lfoWave, lfoRate, lfoDepth, tune, decay }; break;
+            case Wave: row = { waveMix, waveLevel, waveTune, waveDecay, waveStart, waveReverse }; break;
             case Master: return { M::volume, M::kitTune, M::kitDecay, M::accent, M::accentVel, M::chokeTime };
             case Map: return { M::keyMap, M::keysVoice, M::step, M::velCurve, M::humanize, M::clip };
             case Reverb: return { M::revLevel, M::revTime, M::revPreDelay, M::revTone, M::revLowCut, M::revMod };
@@ -92,7 +95,7 @@ struct Page
 
 constexpr auto catalogue()
 {
-    std::array<Page, voiceCount * Master + MixLevel - Master + 4*(banks-MixLevel)> pages {};
+    std::array<Page, voiceCount * (Master+1) + MixLevel - Master + 4*(Wave-MixLevel)> pages {};
     unsigned n = 0;
     for (int pad = 0; pad < voiceCount; ++pad)
         for (int bank = 0; bank < (pad ? Master : MixLevel); ++bank)
@@ -101,8 +104,9 @@ constexpr auto catalogue()
             pages[n++] = { pad, bank };
         }
     // Append mixer banks so existing remote-control page ids and order stay unchanged.
-    for (int bank = MixLevel; bank < banks; ++bank)
+    for (int bank = MixLevel; bank < Wave; ++bank)
         for (int pad = 0; pad < voiceCount; pad += 4) pages[n++] = { pad, bank };
+    for (int pad = 0; pad < voiceCount; ++pad) pages[n++] = { pad, Wave }; // and the files after those
     return std::pair { pages, n };
 }
 inline constexpr auto pages = catalogue();
@@ -124,6 +128,15 @@ struct Editor
     static constexpr Row tabs { tabsX, groups }, models { modelX, modelCount }, strips { split, 3 }, mixer { split, 4 };
     static constexpr int xyX = 290, xyY = 120, xyW = 267, xyH = bottom-xyY-7;
     static constexpr int liveW = xyW + 2*(xyX-split), liveMid = split+liveW/2, livePadTop = xyY-6;
+    // WAVE: the file on the left, its four keys on the right. The list takes the whole bay, with its folder and its
+    // two keys in place of the tabs.
+    static constexpr int waveW = modelX-split-gap, waveKeyH = 50, listRow = 40, listTurn = 25;
+    static constexpr Row waveKeys { modelX, 2 };
+    static constexpr int listKeyW = 92, listBack = right-2*listKeyW-gap, listCancel = right-listKeyW;
+    enum Press { nothing = -1, Load, Clear, Previous, Next, Back, Cancel, Entry }; // Entry + a row of the list
+    int press = nothing, pressTop = 0;
+    bool dragging = false;
+    const char* notice = nullptr; // why the last file was refused
     int w = width, h = height;
     int pad = 0, group = Voice, selected[groups] { Basic, Filter, Steps, Master, Reverb, MixLevel, Basic };
     bool play = false, full = true, moving = false, down = false;
@@ -141,10 +154,11 @@ struct Editor
     int subCount() const
     {
         if (group == Live) return pairCount+1;
-        return first[group+1] - first[group] - (group == Voice && page().slots() <= 6);
+        return first[group+1] - first[group] + (group == Voice ? 1 - (page().slots() <= 6) : 0);
     }
     int subBank (int slot) const
     {
+        if (group == Voice && slot == subCount()-1) return Wave;
         const int bank = first[group]+slot;
         return bank == CircuitB && page().slots() <= 6 ? Amp : bank;
     }
@@ -158,15 +172,18 @@ struct Editor
     {
         float params[6] {}, mix[voiceCount] {};
         int model[voiceCount] {}, level[voiceCount] {};
+        bool file[voiceCount] {};
         bool flash[voiceCount] {};
         int face = -1, drag = -1;
         uint32_t historyTime = 0, historyEnd = 0;
+        unsigned wave = 0;
+        int press = nothing;
     } shown;
     bool hasHistory = false;
     uint32_t seen = 0, lastHit = 0;
     uint64_t stamp = 0;
     uint32_t render (const sixteen_screen_surface_t&, bool, sixteen_screen_rect_t*, uint32_t,
-                     const std::atomic<float>*, const HitMeter&);
+                     const std::atomic<float>*, const HitMeter&, const WaveFiles&);
 };
 
 // The main thread owns gesture boundaries. Keep space for the last point and END even
