@@ -20,7 +20,7 @@ struct WaveFiles
     enum Status : uint8_t { none, waiting, ready, missing, unreadable, noRoom };
     struct Slot
     {
-        char path[wavefile::pathSize] {}; // below the shared folder, empty for none
+        char path[wavefile::pathSize] {}; // as a state keeps it, empty for none
         Status status = none;
         wavefile::Loaded info; // `wave` is the engine's, never read here
     };
@@ -36,7 +36,7 @@ struct WaveFiles
     }
     static const char* root() { return folder; }
     static void setRoot (const char* pluginPath) { wavefile::sharedFolder (pluginPath, folder); }
-    static bool full (char (&out)[2 * wavefile::pathSize], const char* path) { return wavefile::join (out, folder, path); }
+    static bool full (char (&out)[2 * wavefile::pathSize], const char* path) { return wavefile::join (out, *path == '/' ? "" : folder, path); }
 
     size_t held (int except) const
     {
@@ -60,7 +60,7 @@ struct WaveFiles
             && (int64_t) info.st_size == slot.info.length && (int64_t) info.st_mtime == slot.info.changed;
     }
 
-    // --- The list ---
+    // --- The list, for a host without a sample menu ---
     wavefile::Listing list;
     char where[wavefile::pathSize] {}; // the folder it shows, empty for the choice of places
     int bar = 0, top = 0;

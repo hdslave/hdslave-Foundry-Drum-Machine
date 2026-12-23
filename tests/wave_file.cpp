@@ -2,9 +2,12 @@
 // hold, and files cut short or full of noise. `make sanitize` runs it under AddressSanitizer and UBSan.
 #include "wave_file.h"
 
+#include <atomic>
+#include <climits>
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -173,6 +176,30 @@ void names()
                            "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe9\xbc" }) CHECK (!good (s));
     CHECK (good (std::string (1023, 'a')) && !good (std::string (1024, 'a')) && !good (std::string ("a\0b", 3)));
 
+    // A whole path is the other form a state takes. What the host hands over becomes the one below the stick if it can.
+    auto stored = [] (const std::string& s) { return storedPath (s.data(), s.size()); };
+    for (const char* s : { "a.wav", "Samples/a.wav", "/a.wav", "/media/other/Loops/a b.wav" }) CHECK (stored (s));
+    for (const char* s : { "", "/", "//a.wav", "/a/../b.wav", "/a/", "../a.wav", "/a\nb" }) CHECK (!stored (s));
+    CHECK (stored ("/"+std::string (1022, 'a')) && !stored ("/"+std::string (1023, 'a')));
+    auto kept = [] (const std::string& root, const std::string& file) {
+        char out[pathSize] = "none";
+        const bool ok = toStored (root.c_str(), file.c_str(), out);
+        CHECK (ok || !std::strcmp (out, "none"));
+        return std::string (out);
+    };
+    CHECK (kept ("/media/stick", "/media/stick/Samples/a.wav") == "Samples/a.wav");
+    CHECK (kept ("/media/stick/", "/media/stick/Samples/a.wav") == "Samples/a.wav");
+    CHECK (kept ("/media/stick", "/media/stick2/Samples/a.wav") == "/media/stick2/Samples/a.wav");
+    CHECK (kept ("/", "/Samples/a.wav") == "/Samples/a.wav");
+    for (const char* s : { "", "Samples/a.wav", "/media/stick", "/media/stick/", "/media/stick/../a.wav", "/media/stick//a.wav" })
+        CHECK (kept ("/media/stick", s) == (std::strcmp (s, "/media/stick") ? "none" : s));
+    const auto other = folder+"/other";
+    CHECK (symlink (folder.c_str(), other.c_str()) == 0);
+    char real[PATH_MAX];
+    CHECK (realpath (folder.c_str(), real));
+    CHECK (kept (other, std::string (real)+"/Samples/a.wav") == "Samples/a.wav"); // the same stick by another name
+    std::remove (other.c_str());
+
     auto shared = [] (const char* plugin, const char* stick) {
         if (stick) setenv ("BOOTMENU_STICK", stick, 1);
         else unsetenv ("BOOTMENU_STICK");
@@ -203,6 +230,20 @@ void names()
     CHECK (list.read (dir.c_str()) && list.count == 3);
     CHECK (!std::strcmp (list.name (0), "zoo") && list.folder (0) && !std::strcmp (list.name (1), "A.WAV") && !std::strcmp (list.name (2), "b.wav"));
     CHECK (Read (dir+"/pipe.wav").result == Result::unreadable); // and it does not wait for one
+    // Nothing but a plain file is opened at all. A pipe's writer waits for the first reader that opens it.
+    {
+        const auto writer = [&] { return ::open ((dir+"/pipe.wav").c_str(), O_WRONLY | O_NONBLOCK); };
+        CHECK (writer() < 0 && errno == ENXIO);
+        std::atomic<bool> opened { false };
+        std::thread waiting ([&] { const int fd = ::open ((dir+"/pipe.wav").c_str(), O_WRONLY); opened = true; ::close (fd); });
+        usleep (50000);
+        CHECK (Read (dir+"/pipe.wav").result == Result::unreadable);
+        usleep (50000);
+        CHECK (!opened);
+        const int end = ::open ((dir+"/pipe.wav").c_str(), O_RDONLY | O_NONBLOCK);
+        waiting.join();
+        ::close (end);
+    }
     CHECK (!list.read ((dir+"/none").c_str()) && list.count == 0);
     for (const char* s : { "/b.wav", "/A.WAV", "/no.txt", "/.c.wav", "/pipe.wav", "/zoo", "" }) std::remove ((dir+s).c_str());
 }

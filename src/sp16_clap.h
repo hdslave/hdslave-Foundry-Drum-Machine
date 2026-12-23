@@ -8,6 +8,9 @@ void initEditor (Plugin& p)
     const auto* d = static_cast<const sixteen_host_screen_t*> (ext (SIXTEEN_EXT_SCREEN_HOST));
     if (d && d->struct_size >= sizeof (*d) && d->version >= SIXTEEN_SCREEN_VERSION && d->request_redraw)
         p.display = d;
+    const auto* m = static_cast<const sixteen_host_sample_menu_t*> (ext (SIXTEEN_EXT_SAMPLE_MENU_HOST));
+    if (m && m->struct_size >= sizeof (*m) && m->version >= SIXTEEN_SAMPLE_MENU_VERSION && m->open)
+        p.menu = m;
     p.remote = static_cast<const clap_host_remote_controls*> (ext (CLAP_EXT_REMOTE_CONTROLS));
     if (!p.remote) p.remote = static_cast<const clap_host_remote_controls*> (ext (CLAP_EXT_REMOTE_CONTROLS_COMPAT));
     p.timers = static_cast<const clap_host_timer_support*> (ext (CLAP_EXT_TIMER_SUPPORT));
@@ -109,6 +112,7 @@ void activateWaves (Plugin& p, double rate)
     f.resampler = {};
     ++f.version;
     settleWaves (p);
+    p.askPaint();
 }
 
 // A state's or a kit's files, read here and published with its values. A drum whose file has not changed keeps it.
@@ -151,40 +155,82 @@ void filesChanged (Plugin& p)
     p.mainChanged.store (true, std::memory_order_release);
     if (p.hostState && p.hostState->mark_dirty) p.hostState->mark_dirty (p.host);
     wakeEditor (p);
+    p.askPaint();
 }
-// Puts the file at `path` in the drum on show. One that cannot be used changes nothing but the page's notice.
-bool loadFile (Plugin& p, const char* path)
+// Puts the file at `path` in drum `v`. Null, or why it cannot: then nothing changes.
+const char* putFile (Plugin& p, int v, const char* path)
 {
     using sp16::WaveFiles;
-    auto& ed = p.editor;
     auto& f = p.files;
-    const int v = ed.voice();
     collectWaves (p);
     wavefile::Loaded info;
     const auto status = p.active ? f.read (path, v, info) : WaveFiles::waiting;
-    ed.notice = status == WaveFiles::missing ? "That file is gone" : status == WaveFiles::unreadable ? "Not a WAV it can play"
-              : status == WaveFiles::noRoom ? "No room, a kit holds 8 MB" : nullptr;
-    if (ed.notice)
-    {
-        ++f.version;
-        return false;
-    }
+    const char* why = status == WaveFiles::missing ? "That file is gone" : status == WaveFiles::unreadable ? "Not a WAV it can play"
+                    : status == WaveFiles::noRoom ? "No room, a kit holds 8 MB" : nullptr;
+    if (why) return why;
     auto& slot = f.slots[v];
+    const bool first = slot.status == WaveFiles::none;
     if (path != slot.path) std::snprintf (slot.path, sizeof slot.path, "%s", path);
     slot.status = status;
     slot.info = info;
     publishWave (p, v, info.wave);
     // The first file replaces the drum's own sound, so it is heard. From then on Mix is the player's.
     const auto mix = voiceId (v, V::waveMix);
-    if (p.values[paramIndex (mix)].load (std::memory_order_relaxed) == 0.0f && p.edits.begin (p.values, mix))
+    if (first && p.values[paramIndex (mix)].load (std::memory_order_relaxed) == 0.0f)
     {
-        editValue (p, 0, 1.0f, true);
+        finishEdit (p); // a finger may be on another control
+        if (p.edits.begin (p.values, mix)) editValue (p, 0, 1.0f, true);
         finishEdit (p);
     }
     filesChanged (p);
-    if (ed.play) preview (p);
-    return true;
+    return nullptr;
 }
+// The same for the drum on show, from the page: it says why not, and with PLAY on the drum sounds.
+bool loadFile (Plugin& p, const char* path)
+{
+    auto& ed = p.editor;
+    ed.notice = putFile (p, ed.voice(), path);
+    if (ed.notice) ++p.files.version;
+    else if (ed.play) preview (p);
+    return !ed.notice;
+}
+// LOAD: the host's own sample menu, open on the drum's file. A host without one leaves it to the page's list.
+void chooseFile (Plugin& p)
+{
+    auto& ed = p.editor;
+    const int v = ed.voice();
+    char place[2 * wavefile::pathSize];
+    const bool has = *p.files.slots[v].path && p.files.full (place, p.files.slots[v].path);
+    const sixteen_sample_request_t request { sizeof (request), SIXTEEN_SAMPLE_MENU_VERSION, (uint32_t) v,
+                                             voiceSpecs[v].name, has ? place : nullptr, "wav" };
+    ed.menuClosed = {};
+    ed.keepPlay = p.menu && p.menu->open (p.host, &request);
+    if (ed.keepPlay) return;
+    p.files.browse (v);
+    ed.full = true;
+}
+const sixteen_plugin_sample_menu_t sampleMenu {
+    sizeof (sampleMenu), SIXTEEN_SAMPLE_MENU_VERSION,
+    [] (const clap_plugin* plugin, uint32_t target, const char* path, char* reason, uint32_t size) {
+        auto& p = of (plugin);
+        char keep[wavefile::pathSize];
+        const char* why = target >= (uint32_t) voiceCount || !path ? "No such drum"
+                        : !wavefile::toStored (p.files.root(), path, keep) ? "Its name cannot be saved"
+                        : putFile (p, (int) target, keep);
+        if (why && reason && size) std::snprintf (reason, size, "%s", why);
+        return !why;
+    },
+    [] (const clap_plugin* plugin, uint32_t) {
+        auto& p = of (plugin);
+        if (p.visible.load())
+        {
+            p.editor.keepPlay = false; // the page is back, or never went: its next opening starts afresh
+            return;
+        }
+        p.editor.menuClosed = std::chrono::steady_clock::now();
+        p.files.resampler = {}; // as when the page closes
+    }
+};
 void clearFile (Plugin& p)
 {
     const int v = p.editor.voice();
@@ -198,10 +244,10 @@ void clearFile (Plugin& p)
 void stepFile (Plugin& p, int by)
 {
     char folder[wavefile::pathSize], path[wavefile::pathSize], place[2 * wavefile::pathSize];
-    std::snprintf (folder, sizeof folder, "%s", p.files.slots[p.editor.voice()].path);
-    char* name = std::strrchr (folder, '/');
-    if (!name) return;
-    *name++ = 0;
+    const char* const file = p.files.slots[p.editor.voice()].path;
+    if (!*file) return;
+    const char* const name = wavefile::nameOf (file);
+    std::snprintf (folder, sizeof folder, "%.*s", (int) (name - file), file); // up to its last slash, or nothing
     wavefile::Listing list;
     if (!p.files.full (place, folder) || !list.read (place) || list.step (name, by) < 0)
     {
@@ -212,7 +258,7 @@ void stepFile (Plugin& p, int by)
     for (int tries = 1; tries <= 16; ++tries)
     {
         const char* next = list.name (list.step (name, tries * by));
-        const int n = std::snprintf (path, sizeof path, "%s/%s", folder, next);
+        const int n = std::snprintf (path, sizeof path, "%s%s", folder, next);
         if (std::strcmp (next, name) == 0 || n < 0 || (size_t) n >= sizeof path) return;
         if (loadFile (p, path)) return;
     }
@@ -264,7 +310,7 @@ void movePress (Plugin& p, int x, int y, bool up)
     if (!tap) return;
     switch (press)
     {
-        case E::Load: f.browse (ed.voice()); ed.full = true; break;
+        case E::Load: chooseFile (p); break;
         case E::Clear: clearFile (p); break;
         case E::Previous: stepFile (p, -1); break;
         case E::Next: stepFile (p, 1); break;
@@ -318,7 +364,11 @@ void openScreen (const void* raw, uint16_t w, uint16_t h)
     if (p.visible.load()) closeScreen (raw);
     auto& ed = p.editor;
     ed.w = w; ed.h = h; ed.full = true;
-    ed.play = false; // Pad audition is opt-in each time the editor opens.
+    // Pad audition is opt-in each time the editor opens. Coming straight back from the sample menu is not an opening.
+    using Clock = std::chrono::steady_clock;
+    ed.play = ed.play && ed.keepPlay
+              && (ed.menuClosed == Clock::time_point {} || Clock::now() - ed.menuClosed < std::chrono::seconds (1));
+    ed.keepPlay = false;
     if (w != ed.width || h != ed.height)
         ed.smallCanvas.reset (new (std::nothrow) uint32_t[ed.width*ed.height]);
     ed.seen = p.meter.end.load (std::memory_order_acquire);

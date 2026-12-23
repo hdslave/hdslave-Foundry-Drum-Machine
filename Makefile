@@ -73,7 +73,7 @@ sanitize: $(OUT)/screen-art.h
 	@$(SAN_RUN) \
 	    $(OUT)/asan/fingerprint $(OUT)/asan/Foundry.clap tests/fingerprint.txt > $(OUT)/asan/fingerprint.log 2>&1; \
 	    rc=$$?; if [ $$rc -gt 1 ]; then cat $(OUT)/asan/fingerprint.log; exit $$rc; fi; echo "sanitize: every fingerprint scenario ran clean"
-	$(CXX) $(WAVE_TEST_FLAGS) -O1 $(SAN) tests/wave_file.cpp -o $(OUT)/asan/wave-file
+	$(CXX) $(WAVE_TEST_FLAGS) -O1 $(SAN) tests/wave_file.cpp -pthread -o $(OUT)/asan/wave-file
 	$(SAN_RUN) $(OUT)/asan/wave-file
 
 clean:
@@ -118,7 +118,7 @@ $(OUT)/sp16-host: tests/sp16.cpp tests/sp16_waves.h tests/wav.h $(SP16_HEADERS) 
 
 $(OUT)/sp16-wave-file: tests/wave_file.cpp src/wave_file.h src/wave.h src/dsp.h src/params.h Makefile
 	@mkdir -p $(OUT)
-	$(SP16_CXX) $(SP16_OPT) $(WAVE_TEST_FLAGS) -Wno-psabi $< -static-libstdc++ -static-libgcc -o $@
+	$(SP16_CXX) $(SP16_OPT) $(WAVE_TEST_FLAGS) -Wno-psabi $< -static-libstdc++ -static-libgcc -pthread -o $@
 
 # The same unit build without NEON runs the plain code shared with the MPC edition.
 $(OUT)/Foundry-sp16-vfp.clap: $(SOURCES) $(SP16_HEADERS) src/exports.map Makefile

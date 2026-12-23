@@ -24,8 +24,20 @@ using namespace foundry;
 #define CHECK(x) do { if (!(x)) { std::fprintf (stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit (1); } } while (0)
 std::atomic<int> wakes { 0 }, paints { 0 }, flushes { 0 }, marks { 0 }, timers { 0 }, callbacks { 0 };
 clap_id pageId = CLAP_INVALID_ID;
+// The host's own sample menu, as DriftOS has it: what it was asked, and whether it opens.
+struct Menu { bool offered = false, opens = true; int asked = 0; uint32_t target = 0; std::string label, current, types; } menu;
 const void* extension (const clap_host*, const char* id)
 {
+    static const sixteen_host_sample_menu_t samples { sizeof samples, SIXTEEN_SAMPLE_MENU_VERSION,
+        [] (const clap_host*, const sixteen_sample_request_t* r) {
+            CHECK (r && r->struct_size == sizeof *r && r->version == SIXTEEN_SAMPLE_MENU_VERSION);
+            ++menu.asked;
+            menu.target = r->target;
+            menu.label = r->label ? r->label : "";
+            menu.current = r->current ? r->current : "";
+            menu.types = r->types ? r->types : "";
+            return menu.opens;
+        } };
     static const clap_host_remote_controls remote { nullptr, [] (const clap_host*, clap_id page) { pageId = page; } };
     static const clap_host_params params { [] (const clap_host*, uint32_t) {}, nullptr, [] (const clap_host*) { ++flushes; } };
     static const clap_host_state state { [] (const clap_host*) { ++marks; } };
@@ -38,6 +50,7 @@ const void* extension (const clap_host*, const char* id)
     if (!std::strcmp (id, CLAP_EXT_PARAMS)) return &params;
     if (!std::strcmp (id, CLAP_EXT_STATE)) return &state;
     if (!std::strcmp (id, SIXTEEN_EXT_SCREEN_HOST)) return &display;
+    if (menu.offered && !std::strcmp (id, SIXTEEN_EXT_SAMPLE_MENU_HOST)) return &samples;
     if (!std::strcmp (id, CLAP_EXT_TIMER_SUPPORT)) return &timer;
     return nullptr;
 }
@@ -870,6 +883,7 @@ int main (int argc, char** argv)
     waveThreads (f);
     waveAwake (f, stick);
     wavePage (f, stick, argv[2]);
+    waveMenu (f, stick);
     std::puts ("Files change while they play. The page, its list and its keys passed.");
     demo (f, argv[2]);
     entry->deinit();

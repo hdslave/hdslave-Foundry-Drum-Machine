@@ -825,7 +825,8 @@ node -e "require('sharp')('assets/sp16/foundry.svg').flatten({background:'#0c131
 The ARM tests check four-way drags across all 188 encoder pages, 96 mixer cells and eight LIVE readouts. They also exercise four XY pairs, interrupted gestures, preset changes and note choking.
 Rendering tests check panel margins, card colours and incremental redraws at the edges of the XY pad. They write panel captures
 and `Foundry-demo.wav` under `build/sp16/`. The WAV file tests make a stick in a temporary folder and check the sound of
-every format, the hand-over while the drums play, saved states with missing files, and the WAVE page by touch and selector.
+every format, the hand-over while the drums play, saved states with missing files, the WAVE page by touch and selector, and the host's
+sample menu that LOAD opens.
 `make sp16-sanitize` runs all of these under AddressSanitizer and UBSan, and `make sanitize` gives the file reader cut and
 damaged files. The ARMv7-A build keeps its 97 default-mode hashes in
 `tests/fingerprint-sp16.txt` and its 106 DriftOS hashes in `tests/fingerprint-sp16-driftos.txt`. The MPC has its own reference hashes. See [Audio checks](#audio-checks) for the changes in 0.7.1.

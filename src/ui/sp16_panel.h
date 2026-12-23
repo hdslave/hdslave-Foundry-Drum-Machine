@@ -84,7 +84,7 @@ struct Canvas : Paper
         }
         if (!shown)
         {
-            const char *head = "Load a WAV file", *line = "FROM THE SAMPLES FOLDER";
+            const char *head = "Load a WAV file", *line = "LOAD OPENS YOUR SAMPLES";
             if (slot.status == WaveFiles::missing) head = "Missing", line = "THE DRUM'S OWN SOUND PLAYS";
             if (slot.status == WaveFiles::unreadable) head = "Cannot read it", line = "THE DRUM'S OWN SOUND PLAYS";
             if (slot.status == WaveFiles::noRoom) head = "No room", line = "A KIT HOLDS 8 MB OF FILES";

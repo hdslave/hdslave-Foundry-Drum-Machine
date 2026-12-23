@@ -84,12 +84,14 @@ For a filter sweep, choose a filter type under **SHAPE → Filter** first. To he
 
 Each drum holds one WAV file. Put your files in the **Samples** folder at the root of the stick, in folders if you like. DriftOS records into the same folder.
 
-1. Tap a drum and choose **VOICE → WAVE**, the last tab. Tap **LOAD**.
-2. Turn the selector to move the bar and press it to open a folder or load a file. By touch, tap a row to put the bar on it and tap it again to open or load it. Drag up or down to scroll. **BACK** goes up a folder and **CANCEL** leaves the drum as it was.
-3. Hit the drum. The first file you load sets **Mix** to 100 %, so you hear the file alone. Turn **Mix** down to bring the synth drum back in. At 50 % both play at full level. The badge on the drum's pad reads **WAV** while its file plays alone.
+1. Tap a drum and choose **VOICE → WAVE**, the last tab. Tap **LOAD**. DriftOS opens **BROWSE**, the same menu that loads a sample onto a track, at the drum's file. The title names the drum.
+2. Turn the selector to a file and press it. The mark beside the name shows what the drum plays. BROWSE stays open, so you can hit the drum and try another file. PREVIEW, SORT, search and your other drives work as they do for a track. AIFF, FLAC and MP3 files are greyed out because Foundry plays WAV only.
+3. **BACK** returns to Foundry. The first file you load sets **Mix** to 100 %, so you hear the file alone. Turn **Mix** down to bring the synth drum back in. At 50 % both play at full level. The badge on the drum's pad reads **WAV** while its file plays alone.
 4. **PREV** and **NEXT** step through the other files in the same folder. With **SELECT** switched to **PLAY**, each one sounds as it loads. **CLEAR** takes the file off the drum.
 
-![The file list](files.png)
+On a DriftOS from before this menu opened for plug-ins, **LOAD** shows Foundry's own list of the **Samples** folder instead. The selector moves the bar and its push opens a folder or loads a file. By touch, tap a row twice. **BACK** goes up a folder and **CANCEL** leaves the drum as it was.
+
+![Foundry's own list, for an older DriftOS](files.png)
 
 | Encoder | Control | What it does |
 | --- | --- | --- |
@@ -104,11 +106,11 @@ Start, Tune, Decay and Reverse are read at each hit. A host that locks parameter
 
 - **Formats.** WAV with 8, 16, 24 or 32-bit samples or 32-bit floats, at any sample rate. Stereo files are mixed to mono, and Pan places them.
 - **Length.** A file plays for up to 10 seconds. A longer one keeps its first 10 and shows **FIRST 10 S**. A kit holds 8 MB, about 95 seconds in all.
-- **Saving.** A project or a preset keeps the path of each file and not the sound itself, so keep the files where they are on the stick. When one is gone, the page says **Missing**, the synth drum plays in its place, and the path stays in the project. Put the file back and open the project again to hear it.
+- **Saving.** A project or a preset keeps the path of each file and not the sound itself, so keep the files where they are. A file on the unit's internal drive or on another USB drive is found only while that drive is there. When one is gone, the page says **Missing**, the synth drum plays in its place, and the path stays in the project. Put the file back and open the project again to hear it.
 - **Factory kits** clear the files. **808**, **909** and **606** change the synth drum and leave its file alone.
-- **Names.** The list shows letters that the panel's font lacks as **?**. Such files still load. Names that are not valid UTF-8 are left out of the list.
+- **Names.** Foundry's page shows letters that its font lacks as **?**. Such files still load. A name that is not valid UTF-8 cannot be saved in a project, so its file does not load.
 
-Foundry only reads from the stick. It never changes or deletes a file.
+Foundry only reads your files. It never changes or deletes one.
 
 ## Other pages
 

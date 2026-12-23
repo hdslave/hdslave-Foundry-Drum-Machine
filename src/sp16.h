@@ -6,7 +6,9 @@
 #include <clap/clap.h>
 #include <sixteen/screen.h>
 #include <sixteen/screen-v1.h>
+#include <sixteen/sample-menu.h>
 #include <bitset>
+#include <chrono>
 #include <memory>
 
 namespace foundry::sp16
@@ -140,6 +142,8 @@ struct Editor
     int w = width, h = height;
     int pad = 0, group = Voice, selected[groups] { Basic, Filter, Steps, Master, Reverb, MixLevel, Basic };
     bool play = false, full = true, moving = false, down = false;
+    bool keepPlay = false; // the page closes for the host's sample menu and comes back as it was
+    std::chrono::steady_clock::time_point menuClosed {}; // set once that menu has gone while the page was closed
     int pair = 0;
     bool spring = false;
     float home[2] {};

@@ -461,7 +461,7 @@ void waveMissing (const clap_plugin_factory* f, Stick& stick)
     // What a state may not name is refused whole, and leaves everything as it was.
     const auto before = saved (h);
     std::vector<Bytes> bad;
-    for (const Files& names : std::vector<Files> { { { 16, "Samples/a.wav" } }, { { 0, "../a.wav" } }, { { 0, "/a.wav" } }, { { 0, "" } },
+    for (const Files& names : std::vector<Files> { { { 16, "Samples/a.wav" } }, { { 0, "../a.wav" } }, { { 0, "/../a.wav" } }, { { 0, "//a.wav" } }, { { 0, "" } },
                                                    { { 0, "Samples//a.wav" } }, { { 0, "Samples/./a.wav" } }, { { 0, "Samples/\xff.wav" } },
                                                    { { 0, std::string (1024, 'a') } }, { { 0, "a.wav" }, { 0, "b.wav" } } })
     {
@@ -744,4 +744,148 @@ void wavePage (const clap_plugin_factory* f, Stick& stick, const std::string& di
     h.dump (dir+"/wave-missing.ppm");
     CHECK (fileOf (h, wd) == "Samples/Pack/Hit 03.wav");
     ui->on_close (p);
+}
+
+// LOAD asks the host for its own sample menu, which closes the page, hands files over and opens the page again.
+void waveMenu (const clap_plugin_factory* f, Stick& stick)
+{
+    Stick usb; // another drive
+    const auto sound = rough (900, 21), far = rough (700, 22);
+    stick.file ("Samples/near.wav", wavFile (sound));
+    stick.file ("Samples/text.wav", Bytes { 'n', 'o' });
+    usb.file ("Samples/far.wav", wavFile (far));
+    menu = {};
+    menu.offered = true;
+    Host h (f, false);
+    CHECK (loaded (h, stateOf (plain (0), {})));
+    h.start();
+    auto* p = h.p;
+    auto* ui = h.screen;
+    auto* files = static_cast<const sixteen_plugin_sample_menu_t*> (p->get_extension (p, SIXTEEN_EXT_SAMPLE_MENU));
+    CHECK (files && files->struct_size >= sizeof *files && files->version == SIXTEEN_SAMPLE_MENU_VERSION && files->load);
+    char why[64] = "";
+    auto give = [&] (int voice, const std::string& path) { return files->load (p, uint32_t (voice), path.c_str(), why, sizeof why); };
+    ui->on_open (p, 780, 285);
+    openWaves (h);
+    const auto still = pixels (h);
+    h.tap (600, 105);
+    CHECK (menu.asked == 1 && menu.target == uint32_t (wd) && menu.label == voiceSpecs[wd].name && menu.current.empty() && menu.types == "wav");
+    CHECK (pixels (h) == still); // the page's own list stays out of it
+    ui->on_close (p);
+    int unsaved = marks;
+    CHECK (give (wd, stick.root+"/Samples/near.wav") && marks > unsaved);
+    CHECK (fileOf (h, wd) == "Samples/near.wav" && h.get (voiceId (wd, V::waveMix)) == 1);
+    auto out = strike (h, 2048);
+    for (size_t i = 0; i < sound.size(); ++i) CHECK (out[i] == sound[i]*(1.f/32768));
+    // It stays open for the next try. What the drum cannot play is refused with a reason and changes nothing.
+    unsaved = marks;
+    const auto before = saved (h);
+    CHECK (!give (wd, stick.root+"/Samples/text.wav") && std::strlen (why) > 4);
+    CHECK (!give (wd, stick.root+"/Samples/gone.wav") && !give (wd, "Samples/near.wav") && !give (voiceCount, stick.root+"/Samples/near.wav"));
+    char tight[4] = "abc";
+    CHECK (!files->load (p, wd, (stick.root+"/Samples/gone.wav").c_str(), tight, 3) && tight[2] == 0);
+    CHECK (!files->load (p, wd, (stick.root+"/Samples/gone.wav").c_str(), nullptr, 0));
+    CHECK (saved (h) == before && marks == unsaved);
+    // A file on another drive keeps its whole path, in the project too. The menu opens on it, NEXT walks its folder.
+    const auto place = usb.root+"/Samples/far.wav";
+    CHECK (give (wd, place) && fileOf (h, wd) == place);
+    Host again (f, false);
+    CHECK (loaded (again, saved (h)) && fileOf (again, wd) == place);
+    again.start();
+    out = strike (again, 2048);
+    for (size_t i = 0; i < far.size(); ++i) CHECK (out[i] == far[i]*(1.f/32768));
+    usb.file ("Samples/next.wav", wavFile (sound));
+    ui->on_open (p, 780, 285);
+    h.tap (600, 105);
+    CHECK (menu.asked == 2 && menu.current == place);
+    h.tap (718, 157);
+    CHECK (fileOf (h, wd) == usb.root+"/Samples/next.wav");
+    // The drum it was asked for gets the file, whatever the page shows by then.
+    h.tap (110, 248);
+    CHECK (give (wd, stick.root+"/Samples/near.wav") && fileOf (h, wd) == "Samples/near.wav" && fileOf (h, padVoice[1]).empty());
+    // Mix stays where the player put it when another file follows, 0 % included.
+    h.set (voiceId (wd, V::waveMix), 0);
+    CHECK (give (wd, usb.root+"/Samples/next.wav") && fileOf (h, wd) == usb.root+"/Samples/next.wav");
+    CHECK (h.get (voiceId (wd, V::waveMix)) == 0);
+    CHECK (give (wd, stick.root+"/Samples/near.wav"));
+    h.set (voiceId (wd, V::waveMix), 1);
+    // PLAY is still on straight after the menu. It is off when the page opens afresh, or later once the menu has gone.
+    CHECK (files->closed);
+    enum { straight, reopened, afresh, later };
+    for (int way : { straight, reopened, afresh, later })
+    {
+        const bool chosen = way == straight || way == reopened;
+        ui->on_close (p);
+        ui->on_open (p, 780, 285);
+        h.tap (250, 60); // PLAY
+        if (way != afresh) h.tap (600, 105);
+        ui->on_close (p);
+        if (way == straight || way == later) files->closed (p, wd);
+        if (way == later) usleep (1100000);
+        ui->on_open (p, 780, 285);
+        if (way == reopened) files->closed (p, wd); // a host may show the page first
+        p->reset (p);
+        h.tap (35, 248);
+        float peak = 0;
+        for (int i = 0; i < 8; ++i) peak = std::max (peak, float (h.block()));
+        CHECK ((peak > .01f) == chosen);
+    }
+    // A menu that never covered the page is over too: the next opening is a fresh one.
+    ui->on_close (p);
+    ui->on_open (p, 780, 285);
+    h.tap (250, 60);
+    h.tap (600, 105);
+    files->closed (p, wd);
+    ui->on_close (p);
+    ui->on_open (p, 780, 285);
+    p->reset (p);
+    h.tap (35, 248);
+    for (int i = 0; i < 8; ++i) CHECK (h.block() < 1e-4);
+    // A host may load while the page shows: it draws what the drum has now, also when it starts again.
+    auto draws = [&] { pixels (h); return paints.load(); };
+    int drawn = draws();
+    CHECK (give (wd, usb.root+"/Samples/next.wav") && paints > drawn);
+    h.stop();
+    drawn = draws();
+    h.start();
+    CHECK (paints > drawn);
+    // A finger on another control does not keep a first file from being heard.
+    const int other = padVoice[3];
+    CHECK (h.get (voiceId (other, V::waveMix)) == 0 && ui->touch (p, 0, 420, 200));
+    CHECK (give (other, usb.root+"/Samples/next.wav") && h.get (voiceId (other, V::waveMix)) == 1);
+    ui->touch (p, 2, 420, 200);
+    h.output.changes.clear();
+    h.block();
+    CHECK (h.output.open.empty());
+    // Files at the root of the shared folder have neighbours there.
+    stick.file ("one.wav", wavFile (sound));
+    stick.file ("two.wav", wavFile (far));
+    CHECK (give (wd, stick.root+"/one.wav") && fileOf (h, wd) == "one.wav");
+    h.tap (35, 248);
+    h.tap (718, 157);
+    CHECK (fileOf (h, wd) == "two.wav");
+    h.tap (600, 157);
+    CHECK (fileOf (h, wd) == "one.wav");
+    // A reset while a strike rings on in a tail: the drum still takes the files that follow.
+    for (int i = 0; i < 40; ++i) h.block();
+    h.block (64, { note (36, 1) });
+    for (int i = 0; i < 3; ++i) h.block();
+    h.block (64, { note (36, 2) });
+    p->reset (p);
+    for (const char* name : { "/two.wav", "/one.wav" })
+    {
+        CHECK (give (wd, stick.root+name));
+        for (int i = 0; i < 40; ++i) h.block();
+        p->on_main_thread (p);
+    }
+    p->reset (p);
+    out = strike (h, 2048);
+    for (size_t i = 0; i < sound.size(); ++i) CHECK (out[i] == sound[i]*(1.f/32768));
+    // A menu that cannot open now leaves the page's own list.
+    menu.opens = false;
+    const auto page = pixels (h);
+    h.tap (600, 105);
+    CHECK (pixels (h) != page);
+    ui->on_close (p);
+    menu = {};
 }

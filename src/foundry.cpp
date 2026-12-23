@@ -71,6 +71,7 @@ struct Plugin
     bool active = false;
 #ifdef FOUNDRY_SP16
     const sixteen_host_screen_t* display = nullptr;
+    const sixteen_host_sample_menu_t* menu = nullptr;
     const clap_host_remote_controls* remote = nullptr;
     const clap_host_timer_support* timers = nullptr;
     const clap_host_params* hostParams = nullptr;
@@ -396,7 +397,7 @@ bool loadWaves (const clap_istream* stream, sp16::Paths& paths)
         struct { uint8_t voice, zero; uint16_t length; } entry {};
         if (! readAll (stream, &entry, sizeof (entry)) || entry.voice >= voiceCount || entry.length >= wavefile::pathSize
             || *paths.of[entry.voice] || ! readAll (stream, paths.of[entry.voice], entry.length)
-            || ! wavefile::relativePath (paths.of[entry.voice], entry.length))
+            || ! wavefile::storedPath (paths.of[entry.voice], entry.length))
             return false;
     }
     return true;
@@ -834,6 +835,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
 #ifdef FOUNDRY_SP16
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &screen2;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &screen1;
+    if (std::strcmp (id, SIXTEEN_EXT_SAMPLE_MENU) == 0) return &sampleMenu;
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
         return &remoteControls;
     if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerSupport;

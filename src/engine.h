@@ -274,6 +274,11 @@ struct Engine
             sounding[i] = {};
             stoppedHits[i] = 0;
         }
+#ifdef FOUNDRY_SP16
+        // The tails go silent with `activeMask`. One that still names its file would hold up the drum's next one.
+        for (int i = voiceCount; i < renderVoiceCount; ++i)
+            voices[i].file.stop();
+#endif
         std::fill (queued, queued + voiceCount, 0);
         nextDue = INT64_MAX;
         reverb.clear();

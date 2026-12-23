@@ -74,6 +74,27 @@ inline bool relativePath (const char* path, size_t size)
     return true;
 }
 
+// A path as a state holds it: below the shared folder, or a whole one for a file kept anywhere else.
+inline bool storedPath (const char* path, size_t size)
+{
+    return size && size < pathSize && (*path == '/' ? relativePath (path + 1, size - 1) : relativePath (path, size));
+}
+// `file`, a whole path, as a state keeps it. False: a state cannot.
+inline bool toStored (const char* folder, const char* file, char (&out)[pathSize])
+{
+    auto below = [&] (const char* root) -> const char* {
+        const size_t n = std::strlen (root);
+        if (n < 2 || std::strncmp (file, root, n) != 0) return nullptr;
+        return root[n - 1] == '/' ? file + n : file[n] == '/' ? file + n + 1 : nullptr;
+    };
+    const char* keep = below (folder);
+    if (!keep) // the host may know the stick by another name
+        if (const std::unique_ptr<char, Free> real { ::realpath (folder, nullptr) }) keep = below (real.get());
+    if (*file != '/' || !(keep ? relativePath (keep, std::strlen (keep)) : storedPath (file, std::strlen (file)))) return false;
+    std::snprintf (out, sizeof out, "%s", keep ? keep : file);
+    return true;
+}
+
 // The folder every plug-in on the stick shares: the one above the `Plugins` folder this plug-in was loaded from, else
 // the stick the boot menu started the host from, else the unit's own.
 inline void sharedFolder (const char* pluginPath, char (&folder)[pathSize])
@@ -329,9 +350,12 @@ struct Reader
     }
     Result open (const char* path)
     {
-        file = ::open (path, O_RDONLY | O_CLOEXEC | O_NONBLOCK); // a pipe with a WAV's name must not hold the page up
-        if (file < 0) return errno == ENOENT || errno == ENOTDIR ? Result::missing : Result::unreadable;
+        // A state may name any path, so only a plain file is opened: opening a device can already have an effect.
         struct stat info;
+        const int found = ::stat (path, &info);
+        if (found == 0 && !S_ISREG (info.st_mode)) return Result::unreadable;
+        file = found == 0 ? ::open (path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+        if (file < 0) return errno == ENOENT || errno == ENOTDIR ? Result::missing : Result::unreadable;
         if (::fstat (file, &info) != 0 || !S_ISREG (info.st_mode)) return Result::unreadable;
         size = (uint64_t) info.st_size;
         changed = (int64_t) info.st_mtime;
