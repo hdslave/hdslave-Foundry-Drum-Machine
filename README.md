@@ -105,6 +105,13 @@ up). Set it to BD for an 808 bass line (the **808 Bass Keys** preset). **Key Map
 the General MIDI keys in the table above (52 is the Crash, 53 the Ride, and keys no list names stay silent); its Keys
 Voice plays from 84 up, 96 being its pitch. On the MPC, GM makes pads A01-A16 play GM keys 36-51, not the pads' names.
 
+**Pad lights.** Since 0.7.3, on a host with the screen SDK's `pads()` (hdslaveOS and Melodee 1.1), the sixteen pads
+carry Foundry's own colours while its track is in view, a colour a family: the kick red, snare, clap and rim orange,
+toms violet, hats light blue, cymbals blue, the rest green. The drum the panel shows is bright, the others dim, and the
+host flares a pad as it is hit. With **Key Map: GM** or a **Keys Voice** each bank plays keys of its own, so the host
+keeps its own lights. The colours are the **Drums** pad layout's: another layout, picked on the Keys page, plays
+other notes under them. Not yet run on the MPC.
+
 ## X0X Drum Works screen
 
 Foundry uses the Melodee 0.7 screen SDK for its X0X Drum Works panel on Edit and Stage PANEL. The sixteen pads light in playing order.
@@ -867,6 +874,9 @@ these compiler flags.
 Copy `build/Foundry.clap` to `Melodee/Plugins/hdslave/hdslave Foundry.clap` on the card, then pick it on an
 empty track: Stage, Plugin, hdslave, hdslave Foundry. Its pads become the kit. It needs only libc and libm (glibc 2.35 or
 older).
+
+Copy `assets/picker.png` beside it as `hdslave Foundry.png`: hdslaveOS 1.1 shows it in the Plug-ins picker. Other hosts
+ignore it.
 
 Since 0.7.0 every pad bank (52-99, and the notes below 36) plays the same sixteen voices. Since 0.6.5 it uses the official screen extension on MPC and in the desktop wrapper. hdslaveOS reads the embedded
 A01–A16 drum map and can use Foundry’s second stereo output, SC Key, for the master compressor.
