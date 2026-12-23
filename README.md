@@ -105,6 +105,12 @@ up). Set it to BD for an 808 bass line (the **808 Bass Keys** preset). **Key Map
 the General MIDI keys in the table above (52 is the Crash, 53 the Ride, and keys no list names stay silent); its Keys
 Voice plays from 84 up, 96 being its pitch. On the MPC, GM makes pads A01-A16 play GM keys 36-51, not the pads' names.
 
+**Ring prints.** Since 0.7.3 the MPC build tells the host how long the Delay and Reverb can ring after the last hit
+(none while no voice sends to them), so hdslaveOS's Ring print waits for the next repeat instead of ending in the gap
+before it. It is an upper bound, and endless only where the Tape delay's feedback feeds itself. A Ring print still
+renders ten seconds of ringing at the most, and the reported tail does not change when Foundry sleeps. Not yet run on
+the MPC.
+
 **Pad lights.** Since 0.7.3, on a host with the screen SDK's `pads()` (hdslaveOS and Melodee 1.1), the sixteen pads
 carry Foundry's own colours while its track is in view, a colour a family: the kick red, snare, clap and rim orange,
 toms violet, hats light blue, cymbals blue, the rest green. The drum the panel shows is bright, the others dim, and the
@@ -854,7 +860,8 @@ The tests load the plug-in through the CLAP API and check:
 - the Keys voice's pitch, Tune, Kit Tune, the GM map (every key from 0 to 127: only the keys the table names
   play, so key 0 is silent), MIDI notes;
 - the side chain three ways; the reverb, ping-pong delay, analog filter, compressor and Limit; the delay's time
-  turned while it sleeps (its next echo on time and at pitch, nothing from before it went quiet);
+  turned while it sleeps (its next echo on time and at pitch, nothing from before it went quiet); the reported tail,
+  never shorter than the delay and reverb measure, none when nothing is sent, and the host told when it changes;
 - the same output whatever the block size (1, 37, 128, 4096 frames, settings and notes on the first frame too);
 - every voice ending when its sound does, whatever was played before (the toms' and conga's unheard second network,
   a Model switched between hits, the 909 rim's last network); pitches far past the design range (the Keys voice at

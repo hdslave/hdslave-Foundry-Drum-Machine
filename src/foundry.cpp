@@ -77,6 +77,12 @@ struct Plugin
     const melodee_screen_host_t* hostScreen = nullptr;
     Screen screen;
     PadLights lights;
+    // The tail (tailGet): the song's tempo as the engine has it, and what the host was last told. tailMoved: something it
+    // is worked out from may have moved.
+    const clap_host_tail* hostTail = nullptr;
+    std::atomic<double> tempo { 120.0 };
+    std::atomic<uint32_t> toldTail { 0 };
+    bool tailMoved = true;
 #endif
     HitMeter meter;
     Auditions auditions;
@@ -219,6 +225,10 @@ void updateTransport (Plugin& p, const clap_event_transport* t)
         if ((t->flags & CLAP_TRANSPORT_HAS_TIME_SIGNATURE) && t->tsig_num > 0 && t->tsig_denom > 0)
             bar = 4.0 * t->tsig_num / t->tsig_denom;
         p.engine.transport (playing, beats, bpm, bar);
+#ifndef FOUNDRY_SP16
+        if (bpm != p.tempo.load (std::memory_order_relaxed))
+            p.tempo.store (bpm, std::memory_order_relaxed), p.tailMoved = true;
+#endif
     }
     else
         p.engine.transport (false, std::numeric_limits<double>::quiet_NaN(), 0.0, 4.0);
@@ -246,6 +256,9 @@ void handle (Plugin& p, const clap_event_header* e)
             p.blockChanged |= p.applied[index] != value;
             p.applied[index] = value;
             p.engine.set (info.id, value);
+#ifndef FOUNDRY_SP16
+            p.tailMoved = true;
+#endif
             askLights (p, info.id);
             break;
         }
@@ -502,6 +515,47 @@ bool noteNameGet (const clap_plugin*, uint32_t index, clap_note_name* name)
 }
 const clap_plugin_note_name noteNameExtension { noteNameCount, noteNameGet };
 
+#ifndef FOUNDRY_SP16
+// Tail: how long the delay and the reverb ring after the last hit, 0 while nothing is sent to them. A host that renders
+// until the sound is over (hdslaveOS's Ring print) waits this long in silence, where the next repeat may still come.
+// Endless only where Tape's repeats never die.
+uint32_t tailGet (const clap_plugin* plugin)
+{
+    auto& p = of (plugin);
+    const auto value = [&p] (clap_id id) { return p.values[paramIndex (id)].load (std::memory_order_relaxed); };
+    bool toDelay = false, toReverb = false;
+    for (int v = 0; v < voiceCount; ++v)
+    {
+        toDelay |= value (voiceId (v, V::delay)) > 0.0f;
+        toReverb |= value (voiceId (v, V::reverb)) > 0.0f;
+    }
+    const bool reverb = value (M::revLevel) > 0.0f, through = toDelay && reverb && value (M::dlyToRev) > 0.0f;
+    double seconds = 0.0;
+    if (toDelay && (value (M::dlyLevel) > 0.0f || through))
+        seconds = Delay::tailSeconds (dlyTimeBeats[(int) value (M::dlyTime)] * 60.0 / p.tempo.load (std::memory_order_relaxed),
+                                      value (M::dlyFeedback), value (M::dlyTone), (int) value (M::dlyMode), p.engine.rate);
+    if (reverb && (toReverb || through))
+    {
+        const double ring = Reverb::tailSeconds (revSeconds (value (M::revTime)), value (M::revPreDelay));
+        seconds = through ? seconds + ring : std::max (seconds, ring); // the repeats run into it, or the two ring side by side
+    }
+    const double samples = seconds * p.engine.rate;
+    const auto told = std::isinf (samples) ? (uint32_t) INT32_MAX : (uint32_t) std::min (samples, (double) INT32_MAX - 1.0);
+    p.toldTail.store (told, std::memory_order_relaxed);
+    return told;
+}
+const clap_plugin_tail tailExtension { tailGet };
+
+// [audio thread] The host reads the tail again when it is another than it last read.
+[[gnu::noinline, gnu::cold]] void tellTail (Plugin& p)
+{
+    p.tailMoved = false;
+    const uint32_t before = p.toldTail.load (std::memory_order_relaxed);
+    if (tailGet (&p.clap) != before && p.hostTail != nullptr && p.hostTail->changed != nullptr)
+        p.hostTail->changed (p.host);
+}
+#endif
+
 // The plug-in -------------------------------------------------------------------------------------------------
 
 bool pluginInit (const clap_plugin* plugin)
@@ -512,6 +566,7 @@ bool pluginInit (const clap_plugin* plugin)
     initEditor (p);
 #else
     p.hostScreen = static_cast<const melodee_screen_host_t*> (screenHostOf (p.host));
+    p.hostTail = static_cast<const clap_host_tail*> (p.host->get_extension (p.host, CLAP_EXT_TAIL));
     p.lights.find (p.host);
     if (p.hostScreen && p.hostScreen->redraw)
 #endif
@@ -556,6 +611,9 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
     auto& p = of (plugin);
     p.engine.prepare (rate, maxFrames);
     p.meter.clear();
+#ifndef FOUNDRY_SP16
+    p.tailMoved = true;
+#endif
     p.active = true;
     return true;
 }
@@ -656,7 +714,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     p.edits.send (p.host, process->in_events, process->out_events, p.values);
 #endif
     if (p.mainChanged.exchange (false, std::memory_order_acquire))
+    {
         applyPendingPreset (p);
+#ifndef FOUNDRY_SP16
+        p.tailMoved = true;
+#endif
+    }
     // The host's transport first: notes at the block's first frame read the song's place (chance, cycles).
     updateTransport (p, process->transport);
 
@@ -710,6 +773,10 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         p.blockChanged = false;
         p.askPaint();
     }
+#ifndef FOUNDRY_SP16
+    if (p.tailMoved)
+        tellTail (p);
+#endif
 #if !defined(FOUNDRY_SP16) && !defined(FOUNDRY_DESKTOP)
     // The MPC idle gate watches only the stereo mix. Keep time running through
     // silent gaps before delayed hits, echoes and hits heard only on SC Key.
@@ -785,6 +852,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
 #else
     // The Sample Plugin SDK's ID for the same table, for a host that knows only that one.
     if (std::strcmp (id, MELODEE_SCREEN_CLAP) == 0 || std::strcmp (id, SAMPLE_SCREEN_CLAP) == 0) return &screenExtension;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &tailExtension;
 #endif
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &paramsExtension;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &stateExtension;
