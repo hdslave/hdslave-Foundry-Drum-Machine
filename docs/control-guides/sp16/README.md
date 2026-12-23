@@ -9,7 +9,9 @@ Foundry is a 16-voice drum machine. Each pad has its own 808, 909 or 606 model. 
 1. Extract the SP-16 ZIP at the root of your USB stick. Keep `Plugins/Foundry.clap` in place. The guide and licences live in `PluginDocs/hdslave Foundry-docs/`. The sounds and twelve factory kits are built in.
 2. In DriftOS, open **TRACK MENU** on an unused track. Set **TRACK TYPE** to **PLUGIN**, choose **SELECT PLUGIN → hdslave Foundry**, then tap **OPEN UI**. Use the host's preset controls to change kits. Foundry starts on **Default**. Use **808 Kit**, **909 Kit** or **606 Kit** for the original sounds. **Studio 808 Alt**, **Studio 909 Alt** and **Studio 606 Alt** are optional variants. On BD and B2, VOICE → Circuit A includes Punch, and Circuit B has Snap Time and Asymmetry.
 3. Tap **BD** at bottom left to select the bass drum silently. Press the selector to hear it. Tap **909** to change that drum alone. Drag **Decay** up to lengthen it. Switch between **BD** and **SD** to compare them without leaving the page.
-4. To play the same layout on the hardware pads, select the track and turn on **SCALE**. With SCALE lit, press **SHIFT + SCALE**. Choose **CHROMATIC**, set **AREA** to its centre and **ROOT NOTE** to MIDI **36** (two octaves below 60). In Foundry, use **KIT → Mapping → Key Map = Pads**. Keep **Keys Voice** off for a repeating kit across the keyboard.
+4. Press **SCALE** and play the hardware pads. DriftOS 0.0.7 or newer sets them up when you choose Foundry on a new track: pad 1 is **BD**, pad 16 is **CG**, in the same order as the screen. Leave **KIT → Mapping → Key Map** on **Pads** and **Keys Voice** off.
+
+If the pads play the wrong drums, the track kept an older layout. That happens in a project made with an earlier DriftOS, and on a track that held another plug-in first. Press **SHIFT + SCALE** to open SET SCALE and choose **DRUM MAP**. Tap **MAP** and pick **FOUNDRY PADS** if your DriftOS lists it. On any other version or host, choose **CHROMATIC**, set **AREA** to its centre and **ROOT NOTE** to MIDI **36** (two octaves below 60). Both give the layout [below](#pad-and-midi-layout).
 
 The host supplies the sequence. Use the physical pads, MIDI or the host sequencer for recording. Auditions play inside Foundry without sending a note to the recorder. A drum rings out after note release unless its gate, choke group or the host cuts it.
 
@@ -17,7 +19,7 @@ On DriftOS, separate hits on a drum with Choke off can ring together. Foundry ha
 
 ## Live rolls with the touchstrip
 
-Use the physical pads in **SCALE** mode with the mapping above. The touchscreen stays available for selection and editing. Independent rolls on several drums need DriftOS 0.0.6-alpha or newer, which repeats each held plug-in pad on its own. The host supplies the timing.
+Use the physical pads in **SCALE** mode with the [pad layout](#pad-and-midi-layout) below. The touchscreen stays available for selection and editing. Independent rolls on several drums need DriftOS 0.0.6-alpha or newer, which repeats each held plug-in pad on its own. The host supplies the timing.
 
 1. Press **MODE** beside the strip until **REPEAT** lights. In **UTILITY → PADS → TOUCH STRIP**, set **STRIP ACTS ON** and **REPEAT PRIORITY** to **HELD PADS**. Release any XFADER or XY FX assignment that owns the strip.
 2. Hold pad **4** (closed hat). Touch low on the strip and slide up to speed up or down to slow down. You can touch the strip first, too.
