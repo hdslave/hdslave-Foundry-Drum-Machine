@@ -741,7 +741,7 @@ The ARMv7 binaries used for the comparisons have these SHA-256 digests.
 | `0.7.2-sp16.2` | `cafca4b64326ffcbd42613a7cac573d08930daf186147e8faadac3978e154097` |
 | `0.7.2-sp16.3` | `7737b17818b07eef213eb919853887e39477392849bf15ae656508b73498ddc9` |
 | `0.7.2-sp16.4` | `1cea13759e565b2addea7b39ff38ae954c4b70fd2fd6a1480f4361ecc38423a9` |
-| `0.8.0-sp16.1` | `a8f257b1b19246f08d575aaac8b575b63bd4786a29d1c6dc7a2aab87ef0620ca` |
+| `0.8.0-sp16.1` | `b7e57482a5ab966f05f0b98283bf99a41c6cb95985539c67b22e7e9bdc6df8b3` |
 
 #### Independent drum tails in 0.7.2-sp16.4
 
