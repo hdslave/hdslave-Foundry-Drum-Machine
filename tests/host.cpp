@@ -10,6 +10,7 @@
 #include "../src/fx.h"
 #include "../src/params.h"
 #include "../src/melodee_screen.h"
+#include "../src/sample_screen.h"
 
 #include <clap/clap.h>
 
@@ -43,6 +44,12 @@ const clap_plugin_entry* entry = nullptr;
 const clap_plugin_factory* factory = nullptr;
 
 int rescans = 0, presetsLoaded = 0, presetErrors = 0, paints = 0, processRequests = 0;
+int padCalls = 0, callbacks = 0;
+bool padHost = false; // the host lights pads (an older one does not)
+bool padsLeft = false; // told to use its own lights
+int tailChanges = 0, tailChangesOutside = 0; // told of a new tail; and told outside the audio thread's process call
+bool processing = false;
+uint32_t padColours[16] {};
 const void* hostExtension (const clap_host*, const char* id)
 {
     static const clap_host_log log { [] (const clap_host*, clap_log_severity s, const char* m) { std::printf ("  [plug-in log %d] %s\n", (int) s, m); } };
@@ -57,15 +64,20 @@ const void* hostExtension (const clap_host*, const char* id)
         if (flags & MELODEE_SCREEN_RUN) ++processRequests;
     } };
     if (std::strcmp (id, MELODEE_SCREEN_CLAP_HOST) == 0) return &screen;
+    static const sample_screen_host_2_t lights { [] (const void*, uint32_t) {}, [] (const void*, uint32_t) {},
+        [] (const void*, const uint32_t c[16]) { ++padCalls; padsLeft = c == nullptr; if (c) std::copy_n (c, 16, padColours); } };
+    if (padHost && std::strcmp (id, SAMPLE_SCREEN_CLAP_HOST_2) == 0) return &lights;
     if (std::strcmp (id, CLAP_EXT_LOG) == 0) return &log;
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &params;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0) return &presetLoad;
+    static const clap_host_tail tail { [] (const clap_host*) { ++tailChanges, tailChangesOutside += ! processing; } };
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &tail;
     return nullptr;
 }
 
 clap_host host {
     CLAP_VERSION, nullptr, "Foundry test host", "tests", "", "1",
-    hostExtension, [] (const clap_host*) {}, [] (const clap_host*) { ++processRequests; }, [] (const clap_host*) {},
+    hostExtension, [] (const clap_host*) {}, [] (const clap_host*) { ++processRequests; }, [] (const clap_host*) { ++callbacks; },
 };
 
 // Input events for one process call, in time order.
@@ -207,7 +219,9 @@ struct Instance
             p.audio_outputs_count = 2;
             p.in_events = &e.in;
             p.out_events = &out;
+            processing = true;
             CHECK (plugin->process (plugin, &p) != CLAP_PROCESS_ERROR);
+            processing = false;
         }
     }
     // Parameter changes before anything plays: one silent, stopped block of one frame.
@@ -396,6 +410,56 @@ void testDrumMap (const char* path)
     CHECK (map.back() == '}');
 }
 
+
+// The pads' lights: told at once, by family, the page's drum brightest, after Key Map, the Keys voice and the bank.
+void testPadLights()
+{
+    padCalls = 0;
+    { Instance without; CHECK (padCalls == 0); }
+    padHost = true;
+    {
+        Instance i;
+        const auto* ui = static_cast<const melodee_screen_t*> (i.plugin->get_extension (i.plugin, MELODEE_SCREEN_CLAP));
+        CHECK (ui && ui == i.plugin->get_extension (i.plugin, SAMPLE_SCREEN_CLAP));
+        CHECK (padCalls == 1);
+        const auto lit = [] (int k) { return padColours[k] != 0; };
+        const auto bright = [] (int k) { return std::max ({ padColours[k] >> 16, padColours[k] >> 8 & 255, padColours[k] & 255 }) == 255; };
+        for (int k = 0; k < 16; ++k) CHECK_MSG (lit (k) && bright (k) == (k == 0), "pad %d", k);
+        CHECK (padColours[3] == padColours[7] && padColours[3] != padColours[1]); // the two hats alike, not as the snare
+        melodee_screen_input_t turn { MELODEE_SCREEN_WHEEL, 5, false };
+        ui->input (i.plugin, &turn);
+        CHECK (padCalls == 2 && bright (5) && ! bright (0));
+        std::vector<uint32_t> pixels (320 * 218);
+        melodee_screen_frame_t c {};
+        c.width = c.stride = 320; c.height = 218; c.pixels = pixels.data(); c.redraw_all = 1;
+        ui->draw (i.plugin, &c);
+        CHECK (padCalls == 2); // nothing moved: not told again
+        c.reserved = 2;        // bank B: Key Map Pads plays the same sixteen there
+        ui->draw (i.plugin, &c);
+        CHECK (padCalls == 2);
+        // Key Map GM, from the audio thread: a bank has keys of its own there, so the host's lights stand, told from
+        // the main thread. A Keys voice the same.
+        const int before = callbacks;
+        std::vector<float> l, r;
+        const auto still = [] (uint64_t) { return Transport {}; };
+        i.render (128, 128, l, r, still, [&] (uint64_t, uint32_t, Events& e) { e.param (0, i.id ("Key Map"), 1.0); });
+        CHECK (callbacks == before + 1 && padCalls == 2);
+        i.plugin->on_main_thread (i.plugin);
+        CHECK (padCalls == 3 && padsLeft);
+        ui->draw (i.plugin, &c);
+        ui->input (i.plugin, &turn);
+        i.render (128, 128, l, r, still);
+        i.plugin->on_main_thread (i.plugin);
+        CHECK (padCalls == 3 && padsLeft);
+        i.render (128, 128, l, r, still, [&] (uint64_t, uint32_t, Events& e) { e.param (0, i.id ("Key Map"), 0.0); });
+        i.plugin->on_main_thread (i.plugin);
+        CHECK (padCalls == 4 && ! padsLeft && lit (0) && lit (6) && bright (10) && ! bright (5));
+        i.render (128, 128, l, r, still, [&] (uint64_t, uint32_t, Events& e) { e.param (0, i.id ("Keys Voice"), 1.0); });
+        i.plugin->on_main_thread (i.plugin);
+        CHECK (padCalls == 5 && padsLeft);
+    }
+    padHost = false;
+}
 
 void testScreen()
 {
@@ -2027,6 +2091,89 @@ void testFxSleepBoundary()
     }
 }
 
+// clap.tail: as long as the delay and the reverb ring after a hit, down to 100 dB under it, and not much longer; 0 while
+// nothing is sent to them; endless only for Tape's repeats that never die; and the host told, from the audio thread, when
+// it changes.
+void testTail()
+{
+    const auto samplesOf = [] (const Instance& i) { // as hdslaveOS reads it: an instrument that offers none has none
+        const auto* e = static_cast<const clap_plugin_tail*> (i.plugin->get_extension (i.plugin, CLAP_EXT_TAIL));
+        return e != nullptr ? e->get (i.plugin) : 0u;
+    };
+    constexpr double rate = 44100.0;
+    double floor = 0.0; // 100 dB under the dry claves, which every case plays
+    size_t dryEnd = 0;
+    struct Case { const char* name; bool rings; std::vector<std::pair<std::string, double>> values; double bpm; };
+    for (const Case& c : std::vector<Case> {
+             { "dry", false, { { "Delay Feedback", 0.95 }, { "Reverb Time", 1 } }, 120 },
+             { "returns down", false, { { "CL Delay", 1 }, { "CL Reverb", 1 }, { "Delay Level", 0 }, { "Reverb Level", 0 }, { "Delay > Reverb", 1 } }, 120 },
+             { "one repeat", true, { { "CL Delay", 1 }, { "Delay Level", 1 }, { "Delay Time", 10 }, { "Delay Feedback", 0 } }, 90 },
+             { "past the line", true, { { "CL Delay", 1 }, { "Delay Level", 1 }, { "Delay Time", 11 }, { "Delay Feedback", 0 } }, 30 },
+             { "delay", true, { { "CL Delay", 0.7 }, { "Delay Time", 8 } }, 120 },
+             { "mono, full feedback", true, { { "CL Delay", 1 }, { "Delay Level", 1 }, { "Delay Mode", 0 }, { "Delay Time", 0 }, { "Delay Feedback", 0.95 } }, 120 },
+             { "tape", true, { { "CL Delay", 1 }, { "Delay Level", 1 }, { "Delay Mode", 2 }, { "Delay Time", 5 }, { "Delay Feedback", 0.7 } }, 120 },
+             { "reverb", true, { { "CL Reverb", 1 }, { "Reverb Level", 1 }, { "Reverb Pre-Delay", 200 }, { "Reverb Tone", 1 } }, 120 },
+             { "side by side", true, { { "CL Reverb", 1 }, { "CL Delay", 1 }, { "Delay Level", 1 }, { "Delay Time", 8 } }, 120 },
+             { "delay into reverb", true, { { "CL Delay", 1 }, { "Delay Level", 0 }, { "Delay > Reverb", 1 }, { "Reverb Level", 1 }, { "Delay Time", 5 } }, 120 } })
+    {
+        Instance i (rate);
+        auto values = solo (12);
+        values.insert (values.end(), c.values.begin(), c.values.end());
+        i.setup (values);
+        std::vector<float> l, r;
+        i.play ((uint64_t) (rate * 16), { { 0, padKey (12), 1.0 } }, l, r, false, 128, c.bpm);
+        if (floor == 0.0) floor = 1e-5 * peakOf (l);
+        size_t last = 0;
+        for (size_t k = 0; k < l.size(); ++k)
+            if (std::fabs (l[k]) > floor || std::fabs (r[k]) > floor) last = k;
+        if (dryEnd == 0) dryEnd = last;
+        const double ring = (double) (last - std::min (last, dryEnd)) / rate, tail = samplesOf (i) / rate;
+        CHECK_MSG (c.rings ? ring > 0.5 && tail + 0.02 >= ring && tail <= 3.0 * ring : ring < 0.02 && tail == 0.0,
+                   "%s: rings %.2f s, tail %.2f s", c.name, ring, tail);
+    }
+    {
+        Instance i;
+        i.setup ({ { "CL Delay", 1 }, { "Delay Level", 1 }, { "Delay Mode", 2 }, { "Delay Time", 0 }, { "Delay Feedback", 0.95 } });
+        std::vector<float> l, r;
+        i.play (48000 * 30, { { 0, padKey (12), 1.0 } }, l, r);
+        CHECK (samplesOf (i) == INT32_MAX);
+        CHECK_MSG (peakOf (l, 48000 * 29) > 0.01, "%g", peakOf (l, 48000 * 29));
+    }
+    // told when it changes, once, and only then
+    Instance i;
+    std::vector<float> l, r;
+    const auto changesIn = [&] (const std::vector<std::pair<std::string, double>>& values, double bpm = 120.0) {
+        const int before = tailChanges;
+        i.render (1280, 128, l, r, [bpm] (uint64_t) { return Transport { false, bpm, 0.0 }; }, [&] (uint64_t at, uint32_t, Events& e) {
+            for (const auto& [name, v] : values)
+                if (at == 256) e.param (5, i.id (name), v);
+            if (at == 512) e.note (0, CLAP_EVENT_NOTE_ON, 37, 1.0);
+        });
+        return tailChanges - before;
+    };
+    changesIn ({});
+    uint32_t tail = samplesOf (i);
+    const auto moved = [&] { const uint32_t was = tail; tail = samplesOf (i); return tail != was; };
+    CHECK (tail == 0);
+    CHECK (changesIn ({ { "SD Level", -6 }, { "Delay Time", 4 } }) == 0 && ! moved());
+    CHECK (changesIn ({ { "SD Delay", 0.5 } }) == 1 && moved());
+    CHECK (changesIn ({ { "SD Delay", 0.7 }, { "SD Tune", 1 } }) == 0 && ! moved());
+    CHECK (changesIn ({}, 97.0) == 1 && moved());
+    CHECK (changesIn ({}, 97.0) == 0 && ! moved());
+    CHECK (i.loadPreset ("big-room"));
+    CHECK (changesIn ({}, 97.0) == 1 && moved() && tail > 0);
+    CHECK (i.loadPreset ("default"));
+    CHECK (changesIn ({}, 97.0) == 1 && moved() && tail == 0);
+    // other values while it is not active, read before
+    i.plugin->stop_processing (i.plugin);
+    i.plugin->deactivate (i.plugin);
+    CHECK (samplesOf (i) == 0);
+    CHECK (i.loadPreset ("big-room"));
+    CHECK (i.plugin->activate (i.plugin, 48000.0, 1, 4096) && i.plugin->start_processing (i.plugin));
+    CHECK (changesIn ({}, 97.0) == 1 && moved() && tail > 0);
+    CHECK (tailChangesOutside == 0);
+}
+
 // Raw MIDI panic (a host that sends MIDI, not CLAP notes): CC 120 and CC 123 silence the kit. Non-finite and
 // extreme tempos from the transport must neither hang nor make unbounded output.
 void testRawMidiPanicAndTempo()
@@ -2155,6 +2302,7 @@ int main (int argc, char** argv)
     testDescription();
     testDrumMap (argv[1]);
     testParameters();
+    testPadLights();
     testScreen();
     testState();
     testPresets();
@@ -2176,6 +2324,7 @@ int main (int argc, char** argv)
     testModelRoundTrip();
     testRetriggerFromFade();
     testFxSleepBoundary();
+    testTail();
     testRawMidiPanicAndTempo();
     testParamTableGuard();
     testExtremes();

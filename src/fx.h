@@ -79,6 +79,9 @@ struct Reverb
         asleep = true;
         quiet = 0;
     }
+    // How long it rings after a full-scale sound, down to -100 dB: 5/3 of `seconds` (Tone only darkens it), after the
+    // pre-delay; the constant is the network filling.
+    static double tailSeconds (double seconds, double preMs) { return preMs * 0.001 + 0.3 + 1.7 * seconds; }
     // Time: seconds to fall 60 dB; tone 0..1 (dark to bright); pre-delay ms; low cut Hz; mod 0..1.
     void set (float seconds, float tone, float preMs, float lowCut, float mod, float lvl)
     {
@@ -321,6 +324,19 @@ struct Delay
         asleep = true;
         quiet = 0;
         real = size;
+    }
+    // How long it repeats a full-scale sound that has ended, down to -100 dB: a repeat every `seconds`, each under the last
+    // by what the loop passes at the pitch its two filters favour (as set() has them), from the 1 / (1 - loop) a held sound
+    // builds up to. Tape's drive is steepest on a quiet repeat; where that brings the loop to 1 the repeats never die, and
+    // this is infinite.
+    static double tailSeconds (double seconds, float fb, float tone, int m, double sampleRate)
+    {
+        const double a = onePoleCoef (1000.0f * std::pow (16.0f, tone), (float) sampleRate), h = onePoleCoef (60.0f, (float) sampleRate);
+        const double filters = a * (1.0 - h) / (a * std::sqrt (1.0 - h) + h * std::sqrt (1.0 - a));
+        const double loop = fb * filters * (m == 2 ? 1.2 * 0.95 : 1.0);
+        if (loop >= 1.0)
+            return HUGE_VAL;
+        return std::min (seconds, 2.6) * (1.0 + (loop > 1e-5 ? std::ceil ((std::log10 (1.0 - loop) - 5.0) / std::log10 (loop)) : 0.0));
     }
     void set (double seconds, float fb, float tone, int m, float lvl, float rev)
     {

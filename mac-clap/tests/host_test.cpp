@@ -52,6 +52,7 @@ struct StrictHostCtx
     int outParamValues = 0;
     int room = -1;
     uint32_t flags = 0;
+    int tailChanges = 0;
 };
 
 void checkHostPtr (const clap_host_t* h, const char* fn)
@@ -113,6 +114,13 @@ void CLAP_ABI hStateDirty (const clap_host_t* h)
 }
 const clap_host_state_t kHostState { hStateDirty };
 
+void CLAP_ABI hTailChanged (const clap_host_t* h)
+{
+    checkHostPtr (h, "host_tail.changed");
+    ++static_cast<StrictHostCtx*> (h->host_data)->tailChanges;
+}
+const clap_host_tail_t kHostTail { hTailChanged };
+
 const void* CLAP_ABI hostGetExtension (const clap_host_t* h, const char* id)
 {
     checkHostPtr (h, "host.get_extension");
@@ -120,6 +128,7 @@ const void* CLAP_ABI hostGetExtension (const clap_host_t* h, const char* id)
     if (std::strcmp (id, CLAP_EXT_PARAMS) == 0) return &kHostParams;
     if (std::strcmp (id, CLAP_EXT_PRESET_LOAD) == 0 || std::strcmp (id, CLAP_EXT_PRESET_LOAD_COMPAT) == 0) return &kHostPresetLoad;
     if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &kHostState;
+    if (std::strcmp (id, CLAP_EXT_TAIL) == 0) return &kHostTail;
     return nullptr;
 }
 void CLAP_ABI hostRequestRestart (const clap_host_t* h) { checkHostPtr (h, "host.request_restart"); }
@@ -233,6 +242,103 @@ std::string resolveBinaryPath (const std::string& clapPath, std::string& baseOut
 #endif
 }
 
+// A bounce that ends the plug-in's own tail after the last note's sound (none, from a plug-in that offers none) holds
+// every repeat of the delay; and the host is told, through its own pointer, when that tail changes.
+bool testTail (const clap_plugin_factory_t* factory, const char* id)
+{
+    bool ok = true;
+    auto check = [&] (bool c, const char* what) {
+        if (!c) std::fprintf (stderr, "FAIL: tail: %s\n", what), ok = false;
+    };
+    size_t dryEnd = 0;
+    for (const bool sent : { false, true })
+    {
+        StrictHostCtx ctx {};
+        clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
+                           hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };
+        ctx.expectedHost = &host;
+        const clap_plugin_t* plug = factory->create_plugin (factory, &host, id);
+        if (!plug || !plug->init (plug)) return false;
+        const auto* params = static_cast<const clap_plugin_params_t*> (plug->get_extension (plug, CLAP_EXT_PARAMS));
+        const auto* tail = static_cast<const clap_plugin_tail_t*> (plug->get_extension (plug, CLAP_EXT_TAIL));
+        if (!params || !plug->activate (plug, 48000.0, 1, 512) || !plug->start_processing (plug)) return false;
+        auto tailNow = [&] { return tail ? tail->get (plug) : 0u; };
+
+        union Any { clap_event_header_t header; clap_event_param_value_t param; clap_event_note_t note; };
+        std::vector<Any> events;
+        auto set = [&] (const char* name, double v) {
+            for (uint32_t i = 0; i < params->count (plug); ++i)
+            {
+                clap_param_info_t info {};
+                if (!params->get_info (plug, i, &info) || std::strcmp (info.name, name) != 0) continue;
+                Any a;
+                std::memset (&a, 0, sizeof (a));
+                a.param.header = { sizeof (clap_event_param_value_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, 0 };
+                a.param.param_id = info.id;
+                a.param.note_id = a.param.port_index = a.param.channel = a.param.key = -1;
+                a.param.value = v;
+                events.push_back (a);
+                return;
+            }
+            check (false, name);
+        };
+        std::vector<float> heard;
+        auto run = [&] (uint32_t frames) {
+            for (uint32_t done = 0; done < frames; done += 256)
+            {
+                float l[256] {}, r[256] {};
+                float* outs[2] = { l, r };
+                clap_audio_buffer_t buffer { outs, nullptr, 2, 0, 0 };
+                const clap_input_events_t in { &events,
+                    [] (const clap_input_events_t* e) { return (uint32_t) static_cast<const std::vector<Any>*> (e->ctx)->size(); },
+                    [] (const clap_input_events_t* e, uint32_t i) { return &(*static_cast<const std::vector<Any>*> (e->ctx))[i].header; } };
+                const clap_output_events_t out { &ctx, strictOutPush };
+                ctx.lastOutTime = 0;
+                clap_process_t proc {};
+                proc.steady_time = -1;
+                proc.frames_count = 256;
+                proc.audio_outputs = &buffer;
+                proc.audio_outputs_count = 1;
+                proc.in_events = &in;
+                proc.out_events = &out;
+                plug->process (plug, &proc);
+                events.clear();
+                heard.insert (heard.end(), l, l + 256);
+            }
+        };
+        run (256);
+        check (tailNow() == 0, "none while no voice sends to the delay or the reverb");
+        const int told = ctx.tailChanges;
+        if (sent) set ("CL Delay", 1.0), set ("Delay Level", 1.0);
+        set ("Delay Time", 8.0);
+        run (256);
+        check (ctx.tailChanges == told + sent, "the host is told once when it changes, and only then");
+        check ((tailNow() > 0) == sent, "it follows the voices' sends");
+
+        heard.clear();
+        Any hit;
+        std::memset (&hit, 0, sizeof (hit));
+        hit.note.header = { sizeof (clap_event_note_t), 0, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_NOTE_ON, 0 };
+        hit.note.note_id = -1, hit.note.key = 49, hit.note.velocity = 1.0; // the claves
+        events.push_back (hit);
+        run (48000 * 16);
+        float peak = 0.0f;
+        for (float v : heard) peak = std::max (peak, std::fabs (v));
+        size_t last = 0;
+        for (size_t i = 0; i < heard.size(); ++i)
+            if (std::fabs (heard[i]) > 1.0e-4f * peak) last = i;
+        if (!sent) dryEnd = last;
+        check (peak > 0.01f, "a hit sounds");
+        if (sent) check (last > dryEnd + 24000, "the delay repeats it");
+        check (last <= dryEnd + tailNow(), "a bounce ended after the tail holds every repeat");
+        plug->stop_processing (plug);
+        plug->deactivate (plug);
+        plug->destroy (plug);
+    }
+    if (ok) std::printf ("ok    the delay's tail is reported to the host, and told when it changes\n");
+    return ok;
+}
+
 bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
 {
     std::string baseName;
@@ -275,6 +381,7 @@ bool testOnePlugin (const std::string& clapPath, const std::string& snapDir)
         std::fprintf (stderr, "FAIL: %s: the state-load checks above failed\n", desc->id);
         return false;
     }
+    if (!testTail (factory, desc->id)) return false;
     StrictHostCtx ctx {};
     clap_host_t host { CLAP_VERSION, &ctx, "hdslave-strict-host", "hdslave", "", "1.0.0",
                        hostGetExtension, hostRequestRestart, hostRequestProcess, hostRequestCallback };

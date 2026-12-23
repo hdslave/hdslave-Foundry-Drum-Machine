@@ -106,6 +106,19 @@ up). Set it to BD for an 808 bass line (the **808 Bass Keys** preset). **Key Map
 the General MIDI keys in the table above (52 is the Crash, 53 the Ride, and keys no list names stay silent); its Keys
 Voice plays from 84 up, 96 being its pitch. On the MPC, GM makes pads A01-A16 play GM keys 36-51, not the pads' names.
 
+**Ring prints.** Since 0.7.3 the MPC build tells the host how long the Delay and Reverb can ring after the last hit
+(none while no voice sends to them), so hdslaveOS's Ring print waits for the next repeat instead of ending in the gap
+before it. It is an upper bound, and endless only where the Tape delay's feedback feeds itself. A Ring print still
+renders ten seconds of ringing at the most, and the reported tail does not change when Foundry sleeps. Not yet run on
+the MPC.
+
+**Pad lights.** Since 0.7.3, on a host with the screen SDK's `pads()` (hdslaveOS and Melodee 1.1), the sixteen pads
+carry Foundry's own colours while its track is in view, a colour a family: the kick red, snare, clap and rim orange,
+toms violet, hats light blue, cymbals blue, the rest green. The drum the panel shows is bright, the others dim, and the
+host flares a pad as it is hit. With **Key Map: GM** or a **Keys Voice** each bank plays keys of its own, so the host
+keeps its own lights. The colours are the **Drums** pad layout's: another layout, picked on the Keys page, plays
+other notes under them. Not yet run on the MPC.
+
 ## X0X Drum Works screen
 
 Foundry uses the Melodee 0.7 screen SDK for its X0X Drum Works panel on Edit and Stage PANEL. The sixteen pads light in playing order.
@@ -878,7 +891,8 @@ The tests load the plug-in through the CLAP API and check:
 - the Keys voice's pitch, Tune, Kit Tune, the GM map (every key from 0 to 127: only the keys the table names
   play, so key 0 is silent), MIDI notes;
 - the side chain three ways; the reverb, ping-pong delay, analog filter, compressor and Limit; the delay's time
-  turned while it sleeps (its next echo on time and at pitch, nothing from before it went quiet);
+  turned while it sleeps (its next echo on time and at pitch, nothing from before it went quiet); the reported tail,
+  never shorter than the delay and reverb measure, none when nothing is sent, and the host told when it changes;
 - the same output whatever the block size (1, 37, 128, 4096 frames, settings and notes on the first frame too);
 - every voice ending when its sound does, whatever was played before (the toms' and conga's unheard second network,
   a Model switched between hits, the 909 rim's last network); pitches far past the design range (the Keys voice at
@@ -898,6 +912,9 @@ these compiler flags.
 Copy `build/Foundry.clap` to `Melodee/Plugins/hdslave/hdslave Foundry.clap` on the card, then pick it on an
 empty track: Stage, Plugin, hdslave, hdslave Foundry. Its pads become the kit. It needs only libc and libm (glibc 2.35 or
 older).
+
+Copy `assets/picker.png` beside it as `hdslave Foundry.png`: hdslaveOS 1.1 shows it in the Plug-ins picker. Other hosts
+ignore it.
 
 Since 0.7.0 every pad bank (52-99, and the notes below 36) plays the same sixteen voices. Since 0.6.5 it uses the official screen extension on MPC and in the desktop wrapper. hdslaveOS reads the embedded
 A01–A16 drum map and can use Foundry’s second stereo output, SC Key, for the master compressor.
