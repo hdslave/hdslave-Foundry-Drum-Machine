@@ -6,6 +6,7 @@ Separate desktop CLAP build of **hdslave Foundry** for **FL Studio** (2024+) and
 
 - **Multi-Screen MPC Dashboard:** displays all of hdslave Foundry's native MPC screens simultaneously on one resizable Retina/HiDPI panel (with the hardware `K1`–`K3` footer panels removed) and direct mouse, trackpad, and touch control over every parameter, plot, sequencer, and pad.
 - **Shared audio engine.** Starting with 0.7.1, CMake compiles the same [source](../src) as the MPC and SP-16 plug-ins. Build from the complete checkout. This directory owns the desktop shell, panel artwork and MIDI Learn mappings. The desktop pad range stays at notes 36–51 when Keys Voice is off.
+- **Bounces.** The plug-in reports how long its Delay and Reverb can ring after the last hit (`clap.tail`, as the MPC build does), so a host that ends a bounce by that length keeps the repeats. No DAW was tried.
 - **Host checks.** Both build scripts run offscreen panel, automation, controller, preset and state tests plus the [audio checks](../README.md#audio-checks). A failed test stops the script.
 
 ## hdslave plug-in license
