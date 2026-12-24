@@ -1,13 +1,14 @@
 #!/bin/sh
-# The sp16plugins packager checks ARM ELF and the layout of the stick.
+# The SP-16 release ZIP, whose contents are dragged into the stick's Plugins folder: Foundry.clap and Foundry/docs/ (the
+# guide, its pictures and the licences). The sp16plugins packager makes it and checks the ARM ELF.
 set -eu
 if [ "$#" -ne 3 ]; then
     echo "Usage: $0 <sp16plugins checkout> <unit .clap> <output.zip>" >&2
     exit 2
 fi
-case "$3" in
-    *.zip) ;;
-    *) echo "Output must have a .zip extension" >&2; exit 2 ;;
+case "$(basename -- "$3")" in
+    Foundry-*-SP-16.zip) ;;
+    *) echo "Name the ZIP Foundry-<version>-SP-16.zip" >&2; exit 2 ;;
 esac
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 stage=$(mktemp -d)
@@ -28,4 +29,4 @@ if LC_ALL=C grep -aEq 'melodee|sample\.screen|pad_layout' "$stage/Foundry.clap" 
     echo "The SP-16 ZIP would carry another device's screen or text" >&2
     exit 1
 fi
-sh "$1/template/package.sh" --name "hdslave Foundry" "$stage/Foundry.clap" "$stage/docs" "$3"
+sh "$1/template/package.sh" "$stage/Foundry.clap" "$stage/docs" "$3"

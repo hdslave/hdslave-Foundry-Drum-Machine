@@ -6,7 +6,7 @@ Foundry is a 16-voice drum machine. Each pad has its own 808, 909 or 606 model. 
 
 ## Start playing
 
-1. Extract the SP-16 ZIP at the root of your USB stick. Keep `Plugins/Foundry.clap` in place. The guide and licences live in `PluginDocs/hdslave Foundry-docs/`. The sounds and twelve factory kits are built in.
+1. Unzip the download on your computer. On the USB stick you start DriftOS from, open the `Plugins` folder (make it at the root of the stick if there is none) and drag `Foundry.clap` and the `Foundry` folder into it. If the computer asks, replace the older copies of these two. This guide and the licences are in `Foundry/docs/`. The older `PluginDocs/hdslave Foundry-docs/` can be deleted. The sounds and twelve factory kits are built in.
 2. In DriftOS, open **TRACK MENU** on an unused track. Set **TRACK TYPE** to **PLUGIN**, choose **SELECT PLUGIN → hdslave Foundry**, then tap **OPEN UI**. Use the host's preset controls to change kits. Foundry starts on **Default**. Use **808 Kit**, **909 Kit** or **606 Kit** for the original sounds. **Studio 808 Alt**, **Studio 909 Alt** and **Studio 606 Alt** are optional variants. On BD and B2, VOICE → Circuit A includes Punch, and Circuit B has Snap Time and Asymmetry.
 3. Tap **BD** at bottom left to select the bass drum silently. Press the selector to hear it. Tap **909** to change that drum alone. Drag **Decay** up to lengthen it. Switch between **BD** and **SD** to compare them without leaving the page.
 4. Press **SCALE** and play the hardware pads. DriftOS 0.0.7 or newer sets them up when you choose Foundry on a new track: pad 1 is **BD**, pad 16 is **CG**, in the same order as the screen. Leave **KIT → Mapping → Key Map** on **Pads** and **Keys Voice** off.

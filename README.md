@@ -510,7 +510,8 @@ DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16
 tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.8.0-sp16.1-SP-16.zip
 ```
 
-The install ZIP places the unit binary at `Plugins/Foundry.clap`. The desktop preview uses
+The contents of the ZIP, `Foundry.clap` and the `Foundry` folder with the guide and licences, are dragged into the stick's
+`Plugins` folder. The desktop preview uses
 `build/preview/data/driftos/Plugins/Foundry.clap` in its own data directory. The MPC build stays at `build/Foundry.clap`.
 
 ### SP-16 audio and cost
