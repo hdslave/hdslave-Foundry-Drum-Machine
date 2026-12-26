@@ -90,7 +90,7 @@ SP16_TEST_FLAGS := -std=c++17 -O2 $(WARN) -Wno-psabi -Ithird_party/clap/include 
 # The reader of the drums' own files, tested without the plug-in around it.
 WAVE_TEST_FLAGS := -std=c++17 $(WARN) -DFOUNDRY_SP16 -D_FILE_OFFSET_BITS=64 -Isrc
 
-.PHONY: sp16 sp16-preview sp16-test sp16-driftos-check sp16-neon-parity sp16-sanitize
+.PHONY: sp16 sp16-preview sp16-test sp16-driftos-check sp16-patches-check sp16-neon-parity sp16-sanitize
 sp16: $(OUT)/Foundry-sp16.clap
 sp16-preview: $(OUT)/preview/data/driftos/Plugins/Foundry.clap
 
@@ -108,7 +108,7 @@ $(OUT)/preview/data/driftos/Plugins/Foundry.clap: $(SOURCES) $(SP16_HEADERS) src
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(SP16_FLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-$(OUT)/sp16-fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h tests/audio_checks.h Makefile
+$(OUT)/sp16-fingerprint: tests/fingerprint.cpp tests/fingerprint_scenarios.h tests/sp16_patches.h tests/audio_checks.h Makefile
 	@mkdir -p $(OUT)
 	$(SP16_CXX) $(SP16_TEST_FLAGS) $< -static-libstdc++ -static-libgcc -ldl -o $@
 
@@ -131,10 +131,18 @@ sp16-driftos-check: $(OUT)/Foundry-sp16.clap $(OUT)/sp16-fingerprint
 	FOUNDRY_SP16_FPSCR=driftos $(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap tests/fingerprint-sp16-driftos.txt > $(OUT)/sp16/neon-parity-neon.txt
 	cmp tests/fingerprint-sp16-driftos.txt $(OUT)/sp16/neon-parity-neon.txt
 
-sp16-neon-parity: sp16-driftos-check $(OUT)/Foundry-sp16-vfp.clap
+# Random patches against what the 0.8.0-sp16.1 build renders: a fast path has to hold for every setting.
+sp16-patches-check: $(OUT)/Foundry-sp16.clap $(OUT)/sp16-fingerprint
+	@mkdir -p $(OUT)/sp16
+	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16.clap --sp16-patches tests/fingerprint-sp16-patches.txt > $(OUT)/sp16/patches-neon.txt
+	cmp tests/fingerprint-sp16-patches.txt $(OUT)/sp16/patches-neon.txt
+
+sp16-neon-parity: sp16-driftos-check sp16-patches-check $(OUT)/Foundry-sp16-vfp.clap
 	FOUNDRY_SP16_FPSCR=driftos $(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16-vfp.clap > $(OUT)/sp16/neon-parity-vfp.txt
 	cmp $(OUT)/sp16/neon-parity-vfp.txt $(OUT)/sp16/neon-parity-neon.txt
-	@echo "SP-16 NEON parity: $$(wc -l < $(OUT)/sp16/neon-parity-neon.txt) renders match the build without NEON"
+	$(SP16_RUN) $(OUT)/sp16-fingerprint $(OUT)/Foundry-sp16-vfp.clap --sp16-patches > $(OUT)/sp16/patches-vfp.txt
+	cmp $(OUT)/sp16/patches-vfp.txt $(OUT)/sp16/patches-neon.txt
+	@echo "SP-16 NEON parity: $$(cat $(OUT)/sp16/neon-parity-neon.txt $(OUT)/sp16/patches-neon.txt | wc -l) renders match the build without NEON"
 
 # The SP-16 edition and its tests under the same sanitizers as `make sanitize`, built for the machine that runs them.
 sp16-sanitize: $(SP16_HEADERS)
@@ -143,7 +151,7 @@ sp16-sanitize: $(SP16_HEADERS)
 	$(CXX) $(subst -O2,-O1,$(SP16_TEST_FLAGS)) -DFOUNDRY_SP16 $(SAN) -I$(OUT) tests/sp16.cpp -pthread -ldl -o $(OUT)/asan/sp16-host
 	$(SAN_RUN) $(OUT)/asan/sp16-host $(OUT)/asan/Foundry-sp16.clap $(OUT)/asan/sp16
 
-sp16-test: sp16 sp16-driftos-check $(OUT)/sp16-host $(OUT)/sp16-wave-file
+sp16-test: sp16 sp16-driftos-check sp16-patches-check $(OUT)/sp16-host $(OUT)/sp16-wave-file
 	@mkdir -p $(OUT)/sp16
 	sp16-check-glibc $(OUT)/Foundry-sp16.clap
 	$(SP16_RUN) $(OUT)/sp16-wave-file

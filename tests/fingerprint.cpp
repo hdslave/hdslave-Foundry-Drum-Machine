@@ -3,7 +3,7 @@
 // the current sound gives, and `make test` fails if one changes: work meant to keep the sound (a speed-up, a
 // clean-up) must leave them all as they are. A change meant to change the sound updates the file with
 // `make fingerprint-update`.
-//   fingerprint PLUGIN.clap [EXPECTED.txt | --audio | --sp16-neon]
+//   fingerprint PLUGIN.clap [EXPECTED.txt | --audio | --sp16-neon | --sp16-patches [EXPECTED.txt]]
 // Hashes hold for this toolchain and these flags (Melodee's build image, -O3 -mcpu=cortex-a55 -ffp-contract=fast):
 // another compiler may round differently.
 #include <clap/clap.h>
@@ -66,6 +66,9 @@ uint64_t fnv (uint64_t h, const void* data, size_t n)
 }
 
 #include "fingerprint_scenarios.h"
+#if defined(__arm__)
+#include "sp16_patches.h"
+#endif
 
 uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool reset = false)
 {
@@ -544,28 +547,37 @@ int main (int argc, char** argv)
         return failures ? 1 : 0;
     }
     std::map<std::string, std::string> expected;
-    if (argc > 2)
+#if defined(__arm__)
+    const bool patches = argc > 2 && std::strcmp (argv[2], "--sp16-patches") == 0;
+#else
+    constexpr bool patches = false;
+#endif
+    const char* const expectedFile = argc > 2 + patches ? argv[2 + patches] : nullptr;
+    if (expectedFile)
     {
-        FILE* f = std::fopen (argv[2], "r");
+        FILE* f = std::fopen (expectedFile, "r");
         char name[128], hash[32];
         while (f && std::fscanf (f, "%127s %31s", name, hash) == 2)
             expected[name] = hash;
         if (f)
             std::fclose (f);
     }
-    auto all = scenarios();
 #if defined(__arm__)
+    auto all = patches ? randomPatches() : scenarios();
     // FOUNDRY_SP16_FPSCR=driftos renders with DriftOS's audio FPSCR (flush-to-zero, round to
     // nearest), which turns the NEON paths on. `make sp16-neon-parity` compares the hashes with
     // a build without NEON. Host automation that repeats a value at every frame is added, on a
     // settled voice, a ducked voice (mix-only controls) and a drive-only voice.
     const char* fpscrMode = std::getenv ("FOUNDRY_SP16_FPSCR");
-    const bool driftos = fpscrMode && !std::strcmp (fpscrMode, "driftos");
+    const bool driftos = patches || (fpscrMode && !std::strcmp (fpscrMode, "driftos"));
     unsigned savedFpscr = 0;
     if (driftos)
     {
         asm volatile (".fpu neon\nvmrs %0, fpscr" : "=r"(savedFpscr));
         asm volatile ("vmsr fpscr, %0" :: "r"((savedFpscr & ~(3u << 22)) | (1u << 24)));
+    }
+    if (driftos && !patches)
+    {
         // Exercise the wrapped phases at high pitch and across model changes,
         // with both effects running while their levels move independently.
         Scenario sweep {};
@@ -612,6 +624,8 @@ int main (int argc, char** argv)
             all.push_back (r);
         }
     }
+#else
+    const auto all = scenarios();
 #endif
     int changed = 0, count = 0;
     std::string blockHash;
@@ -632,7 +646,7 @@ int main (int argc, char** argv)
         }
         std::printf ("%s %s\n", s.name.c_str(), hash);
         ++count;
-        if (argc > 2 && expected[s.name] != hash)
+        if (expectedFile && expected[s.name] != hash)
         {
             std::fprintf (stderr, "fingerprint: %s is %s, expected %s\n", s.name.c_str(), hash, expected[s.name].empty() ? "(none)" : expected[s.name].c_str());
             ++changed;
@@ -643,7 +657,7 @@ int main (int argc, char** argv)
         asm volatile ("vmsr fpscr, %0" :: "r"(savedFpscr));
 #endif
     entry->deinit();
-    if (argc > 2)
+    if (expectedFile)
         std::fprintf (stderr, "fingerprint: %d scenarios, %d changed\n", count, changed);
     return changed == 0 ? 0 : 1;
 }

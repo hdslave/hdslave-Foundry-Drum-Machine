@@ -825,8 +825,12 @@ cover repeated automation at five block sizes and a high-pitch sweep at 1, 7, 37
 64 frames. The sweep switches models and reverb modulation while both return levels move.
 A missing render, non-finite sample or mismatch between the two key channels fails the test.
 
-`make sp16-neon-parity` also builds the plug-in without NEON and compares all 106
-renders under the same floating-point settings. Both builds must match the fingerprints.
+`make sp16-test` also runs `make sp16-patches-check`: 64 random patches, with any control anywhere in its
+range and moved while the drums play, at five block sizes and six sample rates. Each has to play the samples
+that [0.8.0-sp16.1 plays](tests/fingerprint-sp16-patches.txt).
+
+`make sp16-neon-parity` also builds the plug-in without NEON and compares all 106 renders and the 64
+patches under the same floating-point settings. Both builds must match the fingerprints.
 
 ### SP-16 artwork and validation
 
