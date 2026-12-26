@@ -1,6 +1,6 @@
 # hdslave Foundry
 
-**Current release 0.7.2** with SP-16 build 0.7.2-sp16.4. SP-16 build 0.8.0-sp16.1 is next: a drum can play a WAV file of your own. The released SP-16 build lets repeated hits on a drum ring together with Choke off. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
+**Current release 0.7.2** with SP-16 build 0.7.2-sp16.4. SP-16 build 0.8.0-sp16.2 is next: a drum can play a WAV file of your own, and the drums cost less to play. The released SP-16 build lets repeated hits on a drum ring together with Choke off. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
 
 > **Work in progress.**
 
@@ -497,7 +497,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Build `0.8.0-sp16.1` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Build `0.8.0-sp16.2` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -507,7 +507,7 @@ and package the unit binary with the guide and licences. Adjust the SDK checkout
 ```sh
 sdk="$HOME/src/sp16plugins"
 DOCKER_CONTEXT=colima FOUNDRY_IMAGE=sp16-toolchain:gcc11-egl ./build.sh -j2 sp16-test sp16-neon-parity sp16-preview
-tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.8.0-sp16.1-SP-16.zip
+tools/package-sp16.sh "$sdk" build/Foundry-sp16.clap build/Foundry-0.8.0-sp16.2-SP-16.zip
 ```
 
 The contents of the ZIP, `Foundry.clap` and the `Foundry` folder with the guide and licences, are dragged into the stick's
@@ -743,6 +743,7 @@ The ARMv7 binaries used for the comparisons have these SHA-256 digests.
 | `0.7.2-sp16.3` | `7737b17818b07eef213eb919853887e39477392849bf15ae656508b73498ddc9` |
 | `0.7.2-sp16.4` | `1cea13759e565b2addea7b39ff38ae954c4b70fd2fd6a1480f4361ecc38423a9` |
 | `0.8.0-sp16.1` | `b7e57482a5ab966f05f0b98283bf99a41c6cb95985539c67b22e7e9bdc6df8b3` |
+| `0.8.0-sp16.2` | `a5698abdeaca54fc989423a248a599f93fa8df57dd1aae6b40dea2ac66bb84e9` |
 
 #### Independent drum tails in 0.7.2-sp16.4
 
@@ -805,6 +806,36 @@ A file on its own costs less than the circuit it replaces. Layered with the circ
 fifth to the densest scene. The counts leave out reading a file, which happens on the host's main
 thread. Physical SP-16 timing, load times and listening remain pending.
 
+#### Cheaper drums in 0.8.0-sp16.2
+
+The same sound for less work: none of the 97 standard and 106 DriftOS renders moved, and 64 random patches play the same
+samples as in 0.8.0-sp16.1. Controls, presets, saved states and the panel are as they were. The MPC Sample build
+is the same file as before, and the desktop engine compiles to the same code on macOS.
+
+The drum circuits, their filters, drive and bends, the mix, the reverb, the delay, the master section and the WAV player
+render four samples at a time. These loops run while the audio thread rounds to nearest and flushes subnormals, as
+DriftOS's does, for runs of four samples or more. The plain loops still play shorter runs and every other mode.
+
+These are Cortex-A9 QEMU guest instructions per 64-frame process call at 44.1 kHz, in DriftOS audio mode.
+
+| Scene | 0.8.0-sp16.1 mean / peak | 0.8.0-sp16.2 mean / peak |
+| --- | ---: | ---: |
+| Silent | 1,655.0 / 1,655 | 1,704.0 / 1,704 |
+| Four-drum beat | 152,886.6 / 180,747 | 81,342.0 / 98,634 |
+| One 16-pad strike after silence | 110,474.2 / 253,548 | 61,863.0 / 149,322 |
+| Repeated 16-pad strikes | 401,056.7 / 476,601 | 223,509.1 / 272,199 |
+| Repeated 16-pad strikes with a 12-sample double | 402,257.2 / 525,493 | 225,501.9 / 308,608 |
+| 808 kit, every drum at its longest | 332,879.0 / 500,291 | 195,607.7 / 286,600 |
+| 909 kit, every drum at its longest | 348,062.9 / 463,263 | 205,302.8 / 281,599 |
+| 606 kit, every drum at its longest | 313,814.1 / 479,717 | 189,160.6 / 281,560 |
+| 909 kit with drive, a filter and an LFO on every drum | 452,654.1 / 617,827 | 249,332.8 / 357,390 |
+| Reverb and delay ringing | 69,997.0 / 89,475 | 39,484.0 / 52,348 |
+| A WAV file under all sixteen drums | 359,583.7 / 509,576 | 225,771.8 / 326,118 |
+| Repeated strikes in 7-sample pieces | 401,068.4 / 478,302 | 223,520.9 / 273,900 |
+| Strikes with reverb and delay, one callback cut into single samples | 123,655.0 / 297,088 | 70,017.2 / 297,449 |
+
+Physical SP-16 timing and listening remain pending.
+
 `make sp16-test` checks all 97 normal ARM renders and runs six targeted checks with
 DriftOS's rounding and flush settings.
 
@@ -858,7 +889,7 @@ cmake -S /sdk -B build/check-arm -DCMAKE_BUILD_TYPE=Release -DSP16PLUGINS_BUILD_
 cmake --build build/check-arm --target sp16plugins-check -j2
 check=build/check-arm/conformance/sp16plugins-check
 qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --unit -j 2 build/Foundry-sp16.clap
-qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.8.0-sp16.1-SP-16.zip
+qemu-arm -cpu cortex-a9 -L /opt/sp16/sysroot "$check" --zip build/Foundry-0.8.0-sp16.2-SP-16.zip
 ```
 
 Software checks cover the ARM binary and DriftOS host integration. Physical SP-16 touch response and CPU load remain untested.
