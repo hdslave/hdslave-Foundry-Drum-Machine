@@ -11,6 +11,24 @@
 #include <arm_neon.h>
 #endif
 
+#ifdef FOUNDRY_NEON
+// The SP-16's audio code, in the order it has in the file: a 909 kit's loops, what every kit runs, then the 808's and
+// the 606's. Whatever one kit runs lies together and so fits the processor's 32 KB instruction cache.
+#define FOUNDRY_PLACE(order) [[gnu::section (".text.sorted.foundry." #order)]]
+// A loop of theirs, called by name and never inlined. A run is a tick at most, and GCC, not knowing it, would unroll
+// them to prefetch what the cache already holds: twice the code for nothing. It inlines no ordinary function into one
+// with options of its own, hence the body apart.
+#define FOUNDRY_HOT_MEMBER(order, result, name, parameters, arguments) \
+    [[gnu::noinline, gnu::optimize ("no-prefetch-loop-arrays")]] FOUNDRY_PLACE (order) result name parameters { return name##Body arguments; } \
+    [[gnu::always_inline]] inline result name##Body parameters
+#define FOUNDRY_HOT(order, result, name, parameters, arguments) \
+    [[gnu::always_inline]] inline result name##Body parameters; \
+    [[gnu::noinline, gnu::optimize ("no-prefetch-loop-arrays")]] FOUNDRY_PLACE (order) inline result name parameters { return name##Body arguments; } \
+    [[gnu::always_inline]] inline result name##Body parameters
+#else
+#define FOUNDRY_PLACE(order)
+#endif
+
 namespace foundry
 {
 constexpr float pi = 3.14159265358979f;
@@ -108,6 +126,17 @@ inline float sin2pi (float x)
     return t * (sinC1 + t2 * (sinC3 + t2 * (sinC5 + t2 * sinC7)));
 }
 inline float cos2pi (float x) { return sin2pi (x + 0.25f); }
+#ifdef FOUNDRY_NEON
+// The same where the audio thread rounds to nearest: the turns come off without a call into the maths library.
+inline float sin2piNearest (float x)
+{
+    x -= roundWord (x, true);
+    const float up = 0.5f - x, down = -0.5f - x;
+    x = x > 0.25f ? up : (x < -0.25f ? down : x);
+    const float t = 2.0f * pi * x, t2 = t * t;
+    return t * (sinC1 + t2 * (sinC3 + t2 * (sinC5 + t2 * sinC7)));
+}
+#endif
 
 // tan(x) for x in [0, 1.26] (a corner up to 0.4 of the rate): Pade (3,2), under 1 % off at the top.
 inline float tanPade (float x)
@@ -198,10 +227,20 @@ struct Svf
     float a1 = 1.0f, a2 = 0.0f, a3 = 0.0f, k = 1.4142f;
 
     // Preserve runtime rounding of the fixed-frequency filter coefficients.
+#ifdef FOUNDRY_NEON
+    // The clamp without the maths library. Its product stays at run time, as the thread rounds.
+    [[gnu::noipa]] FOUNDRY_PLACE (48) static float gOf (float hz, float rate)
+    {
+        hz = clampf (hz, 10.0f, 0.4f * rate);
+        asm ("" : "+w"(hz));
+        return tanPade (pi * hz / rate);
+    }
+#else
     static float gOf (float hz, float rate)
     {
         return tanPade (pi * std::fmin (std::fmax (hz, 10.0f), 0.4f * rate) / rate);
     }
+#endif
     void set (float g, float k_)
     {
         k = k_;
@@ -250,6 +289,20 @@ struct Resonator
         else
             c = r * u, s = r * v;
     }
+#ifdef FOUNDRY_NEON
+    [[gnu::noinline]] FOUNDRY_PLACE (47) void tuneNearest (float cycles)
+    {
+        const float u = sin2piNearest (cycles + 0.25f), v = sin2piNearest (cycles);
+        if (r > 0.999998f)
+        {
+            const double scale = r * (1.5 - 0.5 * ((double) u * u + (double) v * v));
+            c = (float) (scale * u);
+            s = (float) (scale * v);
+        }
+        else
+            c = r * u, s = r * v;
+    }
+#endif
     // The same for a low pitch (under about 1 kHz at 48 kHz: an angle under 0.13 a sample), by Taylor series to 1e-8:
     // a third of tune's cost, for the voices retuned every sample (the kick's glide and sigh, the toms' diodes).
 #ifdef FOUNDRY_NEON

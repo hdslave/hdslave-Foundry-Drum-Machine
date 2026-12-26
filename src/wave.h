@@ -175,6 +175,84 @@ struct WaveVoice
         return ((c3 * t + c2) * t + c1) * t + b;
     }
 
+#ifdef FOUNDRY_NEON
+    // A gain across the tick, four samples at a time: first + ramp (k) * slope. Sixteenths add up exactly.
+    struct Ramp
+    {
+        float32x4_t across, first;
+        float slope;
+        [[gnu::always_inline]] Ramp (int pos, float from, float by) : first (vdupq_n_f32 (from)), slope (by)
+        {
+            static const float steps[] = { 1.0f / WaveRates::ticks, 2.0f / WaveRates::ticks, 3.0f / WaveRates::ticks, 4.0f / WaveRates::ticks };
+            across = vaddq_f32 (vdupq_n_f32 ((float) pos * (1.0f / WaveRates::ticks)), vld1q_f32 (steps));
+        }
+        [[gnu::always_inline]] float32x4_t next()
+        {
+            const auto now = vmlaq_n_f32 (first, across, slope);
+            across = vaddq_f32 (across, vdupq_n_f32 (4.0f / WaveRates::ticks));
+            return now;
+        }
+    };
+    // `count` frames, a multiple of four, at any speed: `hermite` four at a time. Whole samples make its coefficients
+    // exact, so twice each is a sum of integers. Returns the last value.
+    template <bool forward> [[gnu::always_inline]] float resample (float* out, int count, float slope)
+    {
+        Ramp gain (pos, g0, slope);
+        const auto part = (uint32_t) step;
+        const auto parts = vdupq_n_u32 (4 * part);
+        const uint32_t starts[] = { 0, part, 2 * part, 3 * part };
+        auto place = vaddq_u32 (vdupq_n_u32 ((uint32_t) at), vld1q_u32 (starts)); // the fractions wrap as `at`'s do
+        const auto five = vdup_n_s16 (5), three = vdup_n_s16 (3);
+        uint64_t frame = at;
+        auto last4 = vdupq_n_f32 (0.0f);
+        struct Group { float32x4_t c1, c2, c3, b, t; };
+        auto fetch = [&]() __attribute__ ((always_inline)) {
+            auto row = [&]() __attribute__ ((always_inline)) {
+                const auto k = (int32_t) (frame >> 32);
+                frame += step;
+                return vld1_s16 (forward ? from + k - 1 : from - k - 2);
+            };
+            const auto r0 = row(), r1 = row(), r2 = row(), r3 = row();
+            const auto low = vtrn_s16 (r0, r1), high = vtrn_s16 (r2, r3);
+            const auto even = vtrn_s32 (vreinterpret_s32_s16 (low.val[0]), vreinterpret_s32_s16 (high.val[0]));
+            const auto odd = vtrn_s32 (vreinterpret_s32_s16 (low.val[1]), vreinterpret_s32_s16 (high.val[1]));
+            const auto w = vreinterpret_s16_s32 (even.val[0]), x = vreinterpret_s16_s32 (odd.val[0]);
+            const auto y = vreinterpret_s16_s32 (even.val[1]), z = vreinterpret_s16_s32 (odd.val[1]);
+            const auto a = forward ? w : z, b = forward ? x : y, c = forward ? y : x, d = forward ? z : w;
+            Group g;
+            g.c1 = vcvtq_n_f32_s32 (vsubl_s16 (c, a), 1);
+            g.c3 = vcvtq_n_f32_s32 (vmlsl_s16 (vmlal_s16 (vsubl_s16 (d, a), b, three), c, three), 1);
+            g.c2 = vcvtq_n_f32_s32 (vmlsl_s16 (vaddq_s32 (vshll_n_s16 (a, 1), vsubq_s32 (vshll_n_s16 (c, 2), vmovl_s16 (d))), b, five), 1);
+            g.b = vcvtq_f32_s32 (vmovl_s16 (b));
+            g.t = vcvtq_n_f32_u32 (place, 32); // `step` leaves its low eight bits clear, so nothing is rounded
+            place = vaddq_u32 (place, parts);
+            return g;
+        };
+        int i = 0;
+        for (; i + 8 <= count; i += 8) // two groups at once: one's sums go into the other's waits
+        {
+            const auto g = fetch(), h = fetch();
+            auto u = vmlaq_f32 (g.c2, g.c3, g.t), v = vmlaq_f32 (h.c2, h.c3, h.t);
+            u = vmlaq_f32 (g.c1, u, g.t), v = vmlaq_f32 (h.c1, v, h.t);
+            u = vmlaq_f32 (g.b, u, g.t), v = vmlaq_f32 (h.b, v, h.t);
+            u = vmulq_f32 (u, gain.next());
+            last4 = vmulq_f32 (v, gain.next());
+            vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), u));
+            vst1q_f32 (out + i + 4, vaddq_f32 (vld1q_f32 (out + i + 4), last4));
+        }
+        if (i < count)
+        {
+            const auto g = fetch();
+            auto u = vmlaq_f32 (g.c2, g.c3, g.t);
+            u = vmlaq_f32 (g.b, vmlaq_f32 (g.c1, u, g.t), g.t);
+            last4 = vmulq_f32 (u, gain.next());
+            vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), last4));
+        }
+        at = frame;
+        return vgetq_lane_f32 (last4, 3);
+    }
+#endif
+
     // Up to n frames of the file into `out`. Returns how many there were and leaves the last one's value in `last`.
     int play (float* out, int n, [[maybe_unused]] bool nearestFlush)
     {
@@ -187,49 +265,23 @@ struct WaveVoice
         int i = 0;
         float y = 0.0f;
 #ifdef FOUNDRY_NEON
-        // The same sums four at a time. Under this rounding mode each lane matches the scalar code to the bit.
         if (nearestFlush && count >= 4)
         {
-            static const float steps[] = { 1.0f, 2.0f, 3.0f, 4.0f };
-            const auto offsets = vld1q_f32 (steps);
-            auto vector = vdupq_n_f32 (0.0f);
-            for (; i + 4 <= count; i += 4)
+            if (copy)
             {
-                float32x4_t value;
-                if (copy)
+                Ramp gain (pos, g0, slope);
+                for (; i + 4 <= count; i += 4)
                 {
                     const int16_t* s = from + (int32_t) (at >> 32) * stride;
                     const auto four = stride > 0 ? vld1_s16 (s) : vrev64_s16 (vld1_s16 (s - 3));
-                    value = vcvtq_f32_s32 (vmovl_s16 (four));
+                    const auto wave4 = vmulq_f32 (vcvtq_f32_s32 (vmovl_s16 (four)), gain.next());
+                    vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), wave4));
+                    y = vgetq_lane_f32 (wave4, 3);
                     at += 4 * one;
                 }
-                else
-                {
-                    int16x4_t rows[4];
-                    alignas (16) uint32_t part[4];
-                    for (int k = 0; k < 4; ++k)
-                    {
-                        const int16_t* s = from + (int32_t) (at >> 32) * stride;
-                        rows[k] = stride > 0 ? vld1_s16 (s - 1) : vrev64_s16 (vld1_s16 (s - 2));
-                        part[k] = (uint32_t) at >> 8;
-                        at += step;
-                    }
-                    const auto t = vmulq_n_f32 (vcvtq_f32_u32 (vld1q_u32 (part)), 0x1p-24f);
-                    const auto low = vtrn_s16 (rows[0], rows[1]), high = vtrn_s16 (rows[2], rows[3]);
-                    const auto even = vtrn_s32 (vreinterpret_s32_s16 (low.val[0]), vreinterpret_s32_s16 (high.val[0]));
-                    const auto odd = vtrn_s32 (vreinterpret_s32_s16 (low.val[1]), vreinterpret_s32_s16 (high.val[1]));
-                    auto lane = [] (int32x2_t v) { return vcvtq_f32_s32 (vmovl_s16 (vreinterpret_s16_s32 (v))); };
-                    const auto a = lane (even.val[0]), b = lane (odd.val[0]), c = lane (even.val[1]), d = lane (odd.val[1]);
-                    const auto c1 = vmulq_n_f32 (vsubq_f32 (c, a), 0.5f);
-                    const auto c3 = vaddq_f32 (vmulq_n_f32 (vsubq_f32 (b, c), 1.5f), vmulq_n_f32 (vsubq_f32 (d, a), 0.5f));
-                    const auto c2 = vsubq_f32 (vaddq_f32 (vsubq_f32 (a, b), c1), c3);
-                    value = vmlaq_f32 (b, vmlaq_f32 (c1, vmlaq_f32 (c2, c3, t), t), t);
-                }
-                const auto across = vmulq_n_f32 (vaddq_f32 (vdupq_n_f32 ((float) (pos + i)), offsets), 1.0f / WaveRates::ticks);
-                vector = vmulq_f32 (value, vmlaq_n_f32 (vdupq_n_f32 (g0), across, slope));
-                vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), vector));
             }
-            y = vgetq_lane_f32 (vector, 3);
+            else
+                i = count & ~3, y = (stride > 0 ? resample<true> (out, i, slope) : resample<false> (out, i, slope));
         }
 #endif
         for (; i < count; ++i)
@@ -247,14 +299,22 @@ struct WaveVoice
 
     // n samples: the circuit's share of what `out` holds, then the file on top. `tickEnd`: the tick ends with them.
     // Returns whether the file, or what eases out after it, still holds the voice.
-    [[gnu::noinline]] bool render (float* out, int n, const float* p, float lfo, const WaveRates& rates, bool nearestFlush, bool tickEnd)
+    [[gnu::noinline]] FOUNDRY_PLACE (59) bool render (float* out, int n, const float* p, float lfo, const WaveRates& rates, bool nearestFlush, bool tickEnd)
     {
         if (edge)
             tick (p, lfo, rates);
         ring = out[n - 1];
         if (circuit && (c0 != 1.0f || c1 != 1.0f))
-            for (int i = 0; i < n; ++i)
+        {
+            int i = 0;
+#ifdef FOUNDRY_NEON
+            if (nearestFlush)
+                for (Ramp gain (pos, c0, c1 - c0); i + 4 <= n; i += 4)
+                    vst1q_f32 (out + i, vmulq_f32 (vld1q_f32 (out + i), gain.next()));
+#endif
+            for (; i < n; ++i)
                 out[i] *= c0 + ramp (pos + i) * (c1 - c0);
+        }
         int filled = 0;
         last = 0.0f;
         if (wave && g0 == 0.0f && g1 == 0.0f)

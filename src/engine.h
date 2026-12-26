@@ -200,7 +200,7 @@ struct Engine
         switchScale = 1.0f / (float) switchLength;
 #ifdef FOUNDRY_NEON
         // Invalidate rate-dependent coefficients before the next strike.
-        sh.dcPole = 0.0f;
+        sh.dcPole = sh.declick = 0.0f;
         sh.envDecay = -1.0f;
 #endif
         sh.rate = (float) rate;
@@ -765,7 +765,7 @@ struct Engine
         voice.lastOut = 0.0f;
         voice.declick = displaced;
         if (displaced != 0.0f)
-            voice.declickCoef = std::exp (-sh.invRate / 0.002f);
+            voice.declickCoef = sh.declickStep();
     }
 
     void chokeTails (int v, int group, uint32_t firing)
@@ -974,6 +974,11 @@ struct Engine
             int64_t n = std::min<int64_t> (frames - done, tick - phase);
             if (nextDue > now)
                 n = std::min<int64_t> (n, nextDue - now);
+#ifdef FOUNDRY_NEON
+            if (sh.neon && n >= fast::least && !tickIdle)
+                chunkFast (left + done, right ? right + done : nullptr, (int) n, phase);
+            else
+#endif
             chunk (left + done, right ? right + done : nullptr, (int) n, phase);
             if (keyL)
                 std::memcpy (keyL + done, key, sizeof (float) * (size_t) n);
@@ -985,28 +990,235 @@ struct Engine
     }
 
 #ifdef FOUNDRY_NEON
-    // Keep one copy for all four buses. Each lane writes a different
-    // frame, with the scalar multiply/add order and no partial loads.
-    [[gnu::noinline]] static void mixBus (float* to, const float* src, int n, const float* ramp, float a, float b, bool vectorMix)
+    // Keep one copy for all four buses.
+    [[gnu::noinline]] static void mixBus (float* to, const float* src, int n, const float* ramp, float a, float b)
     {
-        int i = 0;
-        if (vectorMix)
-        {
-            for (; i + 4 <= n; i += 4)
-            {
-                auto scale = vdupq_n_f32 (a);
-                if (a != b)
-                    scale = vmlaq_n_f32 (scale, vld1q_f32 (ramp + i), b - a);
-                const auto mix = vmlaq_f32 (vld1q_f32 (to + i), vld1q_f32 (src + i), scale);
-                vst1q_f32 (to + i, mix);
-            }
-        }
-        for (; i < n; ++i)
+        for (int i = 0; i < n; ++i)
             to[i] += src[i] * (a == b ? a : a + (b - a) * ramp[i]);
+    }
+
+    // chunk() for the vector unit: four samples or more, while the audio thread rounds and flushes as that unit does
+    // (Shared::neon). The same samples to the last bit; chunk() keeps the shorter runs between a host's events.
+    FOUNDRY_HOT_MEMBER (35, void, chunkFast, (float* left, float* right, int n, int phase), (left, right, n, phase))
+    {
+        // A vector from the middle of a tick may reach past its end.
+        static constexpr float ramp[tick + 3] = { 1 / 16.f, 2 / 16.f, 3 / 16.f, 4 / 16.f, 5 / 16.f, 6 / 16.f, 7 / 16.f, 8 / 16.f,
+                                                  9 / 16.f, 10 / 16.f, 11 / 16.f, 12 / 16.f, 13 / 16.f, 14 / 16.f, 15 / 16.f, 1.f };
+        const auto none = vdupq_n_f32 (0.0f);
+        for (int i = 0; i < n; i += 4)
+        {
+            vst1q_f32 (mixL + i, none);
+            vst1q_f32 (mixR + i, none);
+            vst1q_f32 (revIn + i, none);
+            vst1q_f32 (dlyIn + i, none);
+            vst1q_f32 (key + i, none);
+        }
+        for (unsigned mask = activeMask; mask; mask &= mask - 1)
+        {
+            const int index = firstVoice (mask);
+            Voice& v = voices[index];
+            fast::render (v, buf, n, sh, phase + n == tick);
+            if (!v.active)
+                activeMask &= ~(1u << index);
+            mixVoice (v, n, ramp + phase);
+            if (v.index == scVoice)
+                for (int i = 0; i < n; i += 4)
+                {
+                    const auto x = vld1q_f32 (buf + i);
+                    vst1q_f32 (key + i, index < voiceCount ? x : vaddq_f32 (vld1q_f32 (key + i), x));
+                }
+        }
+        delay.process (dlyIn, mixL, mixR, revIn, n);
+        reverb.process (revIn, mixL, mixR, n);
+        master (left, right, n);
+    }
+    // One voice into one of them.
+    FOUNDRY_HOT_MEMBER (63, void, mixOne, (const Voice& v, int bus, int n, const float* ramp), (v, bus, n, ramp))
+    {
+        float* const to = bus == 0 ? mixL : bus == 1 ? mixR : bus == 2 ? revIn : dlyIn;
+        const auto a = vld1q_dup_f32 (v.g0 + bus), rise = vsubq_f32 (vld1q_dup_f32 (v.g1 + bus), a);
+        for (int i = 0; i < n; i += 4)
+            vst1q_f32 (to + i, vmlaq_f32 (vld1q_f32 (to + i), vld1q_f32 (buf + i), vmlaq_f32 (a, rise, vld1q_f32 (ramp + i))));
+    }
+    // One voice into the four buses, each gain ramped across the tick or held. A bus it sends nothing to is left alone,
+    // to the sign of a zero in it.
+    FOUNDRY_HOT_MEMBER (36, void, mixVoice, (const Voice& v, int n, const float* ramp), (v, n, ramp))
+    {
+        const auto from = vld1q_f32 (v.g0), to = vld1q_f32 (v.g1);
+        // A byte for each gain: whether it is more than a zero at either end of the tick, then whether it moves.
+        const auto a0 = vreinterpretq_u32_f32 (from), a1 = vreinterpretq_u32_f32 (to), differ = veorq_u32 (a0, a1);
+        const auto heard = vtstq_u32 (vshlq_n_u32 (vorrq_u32 (a0, a1), 1), vdupq_n_u32 (0xff000000u)), moves = vtstq_u32 (differ, differ);
+        const uint64_t flags = vget_lane_u64 (vreinterpret_u64_u8 (vmovn_u16 (vcombine_u16 (vmovn_u32 (heard), vmovn_u32 (moves)))), 0);
+        const uint32_t used = (uint32_t) flags & 0x01010101u;
+        const bool moving = flags >> 32, sides = (used & 0x0101u) == 0x0101u, sends = used >= 0x01010000u;
+        if (!sides || (!sends && used > 0x0101u))
+        {
+            const uint32_t rest = sides ? used & 0x01010000u : used;
+            for (int bus = 0; bus < 4; ++bus)
+                if (rest >> 8 * bus & 1u)
+                    mixOne (v, bus, n, ramp);
+            if (!sides)
+                return;
+        }
+        const auto rise = vsubq_f32 (to, from);
+        const auto a = vget_low_f32 (from), b = vget_high_f32 (from), da = vget_low_f32 (rise), db = vget_high_f32 (rise);
+        auto add = [] (float* bus, float32x4_t x, float32x4_t gain) { vst1q_f32 (bus, vmlaq_f32 (vld1q_f32 (bus), x, gain)); };
+        if (moving)
+            for (int i = 0; i < n; i += 4)
+            {
+                const auto x = vld1q_f32 (buf + i), at = vld1q_f32 (ramp + i);
+                add (mixL + i, x, vmlaq_lane_f32 (vdupq_lane_f32 (a, 0), at, da, 0));
+                add (mixR + i, x, vmlaq_lane_f32 (vdupq_lane_f32 (a, 1), at, da, 1));
+                if (sends)
+                {
+                    add (revIn + i, x, vmlaq_lane_f32 (vdupq_lane_f32 (b, 0), at, db, 0));
+                    add (dlyIn + i, x, vmlaq_lane_f32 (vdupq_lane_f32 (b, 1), at, db, 1));
+                }
+            }
+        else
+            for (int i = 0; i < n; i += 4)
+            {
+                const auto x = vld1q_f32 (buf + i);
+                vst1q_f32 (mixL + i, vmlaq_lane_f32 (vld1q_f32 (mixL + i), x, a, 0));
+                vst1q_f32 (mixR + i, vmlaq_lane_f32 (vld1q_f32 (mixR + i), x, a, 1));
+                if (sends)
+                {
+                    vst1q_f32 (revIn + i, vmlaq_lane_f32 (vld1q_f32 (revIn + i), x, b, 0));
+                    vst1q_f32 (dlyIn + i, vmlaq_lane_f32 (vld1q_f32 (dlyIn + i), x, b, 1));
+                }
+            }
+    }
+    // The master section, a stage at a time.
+    FOUNDRY_HOT_MEMBER (37, void, master, (float* left, float* right, int n), (left, right, n))
+    {
+        if (compOn)
+            compress (n);
+        else
+            compEnv = 0.0f;
+        if (switchLeft)
+            crossFilter (n);
+        else if (afxMode)
+            (afxMode == 1 ? fast::filterPairLow : fast::filterPairHigh) (afx[0], afx[1], mixL, mixR, n);
+        if (afxDrive > 0.0f)
+        {
+            fast::drive (mixL, n, afxDrive, afxNorm);
+            fast::drive (mixR, n, afxDrive, afxNorm);
+        }
+        alignas (16) float level[tick];
+        const bool gliding = gainFrames > 0;
+        for (int i = 0; gliding && i < n; ++i)
+        {
+            if (gainFrames > 0)
+                gain = --gainFrames ? gain + gainStep : volume;
+            level[i] = gain;
+        }
+        auto finish = [&] (float* mix, float* out) {
+            for (int i = 0; i < n; i += 4)
+            {
+                auto x = vld1q_f32 (mix + i);
+                x = gliding ? vmulq_f32 (x, vld1q_f32 (level + i)) : vmulq_n_f32 (x, gain);
+                if (clip == 1)
+                {
+                    // Unity up to 0.7: the knee only where something is over it.
+                    const auto size = vabsq_f32 (x);
+                    const auto over = vcgtq_s32 (phaseBits (size), phaseBits (vdupq_n_f32 (0.7f)));
+                    const auto any = vreinterpret_u32_u16 (vmovn_u32 (over));
+                    const auto either = vpmax_u32 (any, any);
+                    if (vget_lane_u32 (either, 0))
+                    {
+                        const auto knee = vmulq_n_f32 (vsubq_f32 (size, vdupq_n_f32 (0.7f)), 1.0f / 0.3f);
+                        const auto y = vmlaq_n_f32 (vdupq_n_f32 (0.7f), fast::tanh4 (knee), 0.3f);
+                        x = vbslq_f32 (over, vbslq_f32 (vdupq_n_u32 (0x80000000u), x, y), x);
+                    }
+                }
+                else if (clip == 2)
+                    x = vminq_f32 (vmaxq_f32 (x, vdupq_n_f32 (-0.98f)), vdupq_n_f32 (0.98f));
+                vst1q_f32 (mix + i, x);
+            }
+            int i = 0;
+            for (; i + 4 <= n; i += 4)
+                vst1q_f32 (out + i, vld1q_f32 (mix + i));
+            for (; i < n; ++i)
+                out[i] = mix[i];
+        };
+        finish (mixL, left);
+        if (right)
+            finish (mixR, right);
+    }
+    // The compressor: its follower a sample at a time, the gain it asks for four at a time.
+    FOUNDRY_HOT_MEMBER (38, void, compress, (int n), (n))
+    {
+        alignas (16) float size[tick];
+        for (int i = 0; i < n; i += 4)
+            vst1q_f32 (size + i, compKeyed ? vabsq_f32 (vld1q_f32 (key + i))
+                                           : vmaxq_f32 (vabsq_f32 (vld1q_f32 (mixL + i)), vabsq_f32 (vld1q_f32 (mixR + i))));
+        float env = compEnv;
+        const float up = compAtk, down = compRel;
+        for (int i = 0; i < n; ++i)
+        {
+            const float rise = size[i] - env;
+            env += rise * (size[i] > env ? up : down);
+            size[i] = env;
+        }
+        compEnv = env;
+        for (int i = 0; i < n; i += 4)
+        {
+            // log2Fast, the gain, exp2Fast.
+            const auto one = vdupq_n_f32 (1.0f);
+            const auto bits = vreinterpretq_u32_f32 (vaddq_f32 (vld1q_f32 (size + i), vdupq_n_f32 (1e-9f)));
+            const auto e = vcvtq_f32_s32 (vsubq_s32 (vreinterpretq_s32_u32 (vshrq_n_u32 (bits, 23)), vdupq_n_s32 (127)));
+            const auto m = vsubq_f32 (vreinterpretq_f32_u32 (vorrq_u32 (vandq_u32 (bits, vdupq_n_u32 (0x7fffff)), vdupq_n_u32 (0x3f800000))), one);
+            const auto db = vmulq_n_f32 (vmlaq_f32 (e, m, vmlsq_n_f32 (vdupq_n_f32 (1.3465f), m, 0.3465f)), 6.0206f);
+            const auto reduce = vmulq_n_f32 (vmaxq_f32 (vsubq_f32 (db, vdupq_n_f32 (compThr)), vdupq_n_f32 (0.0f)), compSlope);
+            const auto x = vmulq_n_f32 (vsubq_f32 (vdupq_n_f32 (compMakeup), reduce), 0.16609640f);
+            const auto bias = vbslq_f32 (vdupq_n_u32 (0x80000000u), x, vdupq_n_f32 (0x1p23f));
+            const auto whole = vsubq_f32 (vaddq_f32 (x, bias), bias), f = vsubq_f32 (x, whole);
+            auto p = vmlaq_n_f32 (vdupq_n_f32 (0.00961813f), f, 0.00133336f);
+            p = vmlaq_f32 (vdupq_n_f32 (0.05550411f), f, p);
+            p = vmlaq_f32 (vdupq_n_f32 (0.24022651f), f, p);
+            p = vmlaq_f32 (vdupq_n_f32 (0.69314718f), f, p);
+            p = vmlaq_f32 (one, f, p);
+            const auto g = vmulq_f32 (p, vreinterpretq_f32_s32 (vshlq_n_s32 (vaddq_s32 (vcvtq_s32_f32 (whole), vdupq_n_s32 (127)), 23)));
+            const auto k = vsubq_f32 (vmlaq_n_f32 (one, g, compMix), vdupq_n_f32 (compMix));
+            vst1q_f32 (mixL + i, vmulq_f32 (vld1q_f32 (mixL + i), k));
+            vst1q_f32 (mixR + i, vmulq_f32 (vld1q_f32 (mixR + i), k));
+        }
+    }
+    // The filter on its way from one setting to another: both paths, a sample at a time.
+    [[gnu::noinline]] void crossFilter (int n)
+    {
+        auto filter = [] (Svf& svf, int mode, float x) {
+            if (mode == 0) return x;
+            float low, band;
+            svf.run (x, low, band);
+            return mode == 1 ? low : x - svf.k * band - low;
+        };
+        for (int i = 0; i < n; ++i)
+        {
+            float l = mixL[i], r = mixR[i];
+            if (switchLeft)
+            {
+                const float oldL = filter (previousFilter[0], previousMode, l);
+                const float oldR = filter (previousFilter[1], previousMode, r);
+                const float blend = (float) --switchLeft * switchScale;
+                l = filter (afx[0], afxMode, l);
+                r = filter (afx[1], afxMode, r);
+                l += blend * (oldL - l);
+                r += blend * (oldR - r);
+                if (!switchLeft && pendingFilter)
+                    changeFilter();
+            }
+            else
+            {
+                l = filter (afx[0], afxMode, l);
+                r = filter (afx[1], afxMode, r);
+            }
+            mixL[i] = l, mixR[i] = r;
+        }
     }
 #endif
 
-    void chunk (float* left, float* right, int n, int phase)
+    FOUNDRY_PLACE (72) void chunk (float* left, float* right, int n, int phase)
     {
         static constexpr float ramp[tick] = { 1 / 16.f, 2 / 16.f, 3 / 16.f, 4 / 16.f, 5 / 16.f, 6 / 16.f, 7 / 16.f, 8 / 16.f,
                                               9 / 16.f, 10 / 16.f, 11 / 16.f, 12 / 16.f, 13 / 16.f, 14 / 16.f, 15 / 16.f, 1.f };
@@ -1048,7 +1260,6 @@ struct Engine
             for (int i = 0; i < n; ++i)
                 mixL[i] = mixR[i] = revIn[i] = dlyIn[i] = key[i] = 0.0f;
 #ifdef FOUNDRY_NEON
-        const bool vectorMix = n >= 4 && sh.neon;
         const bool single = n == 1 && sh.neon;
         auto frame = vdupq_n_f32 (0.0f);
 #endif
@@ -1066,7 +1277,7 @@ struct Engine
 #ifdef FOUNDRY_NEON
                 if (a == b && a == 0.0f)
                     return;
-                mixBus (to, buf, n, ramp + phase, a, b, vectorMix);
+                mixBus (to, buf, n, ramp + phase, a, b);
 #else
                 if (a == b)
                 {
@@ -1091,20 +1302,6 @@ struct Engine
             else
 #endif
             {
-#ifdef FOUNDRY_NEON
-                // A settled stereo pair shares one source load. Ramps,
-                // hard pans and short spans keep the per-bus path.
-                if (n == tick && sh.neon && v.steadyControl && v.g1[0] != 0.0f && v.g1[1] != 0.0f)
-                {
-                    for (int i = 0; i < tick; i += 4)
-                    {
-                        const auto samples = vld1q_f32 (buf + i);
-                        vst1q_f32 (mixL + i, vmlaq_n_f32 (vld1q_f32 (mixL + i), samples, v.g1[0]));
-                        vst1q_f32 (mixR + i, vmlaq_n_f32 (vld1q_f32 (mixR + i), samples, v.g1[1]));
-                    }
-                }
-                else
-#endif
                 {
                     add (mixL, v.g0[0], v.g1[0]);
                     add (mixR, v.g0[1], v.g1[1]);

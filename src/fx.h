@@ -133,7 +133,7 @@ struct Reverb
         }
     }
 
-    [[gnu::noinline]] void modulation (float* position)
+    [[gnu::noinline]] FOUNDRY_PLACE (71) void modulation (float* position)
     {
         static_assert (lines % 4 == 0, "The NEON path processes four delay lines at a time");
         const auto one = vdupq_n_f32 (1.0f);
@@ -168,11 +168,156 @@ struct Reverb
             wrap (vmlaq_n_f32 (length, swing, modDepth * 0.5f));
         }
     }
+
+    // Up to a tick of the network, in groups of four samples: what process() gives. Every line is read further back
+    // than a tick, so its taps, its damping and what goes back into it are worked out a stage at a time instead of a
+    // sample at a time: the same sums in the same order. Counts the silent samples in `quiet`.
+    FOUNDRY_HOT_MEMBER (40, void, block, (const float* in, float* left, float* right, int n), (in, left, right, n))
+    {
+        static_assert (lines == 8, "two groups of four lines");
+        alignas (16) float v[16], d[2][16][4];
+        // The pre-delay and the low cut.
+        {
+            float* const ring = pre.data();
+            int to = preW, from = preW - preDelay;
+            from += from < 0 ? preSize : 0;
+            float low = lowState;
+            const float a = lowA;
+            const bool whole = to + n <= preSize && from + n <= preSize;
+            for (int i = 0; i < n; ++i)
+            {
+                ring[to] = in[i];
+                const float x = ring[from];
+                low += (x - low) * a;
+                v[i] = x - low;
+                ++to, ++from;
+                if (!whole)
+                    to = to == preSize ? 0 : to, from = from == preSize ? 0 : from;
+            }
+            preW = to == preSize ? 0 : to;
+            lowState = low;
+        }
+        for (int a = 0; a < 2; ++a)
+        {
+            float* const ring = ap[a].data();
+            int at = apW[a];
+            for (int i = 0; i < n;)
+            {
+                const int end = i + std::min (n - i, apSize[a] - at);
+                for (; i + 4 <= end; i += 4, at += 4)
+                {
+                    const auto held = vld1q_f32 (ring + at), x = vld1q_f32 (v + i);
+                    const auto y = vmlsq_n_f32 (held, x, 0.6f);
+                    vst1q_f32 (ring + at, vmlaq_n_f32 (x, y, 0.6f));
+                    vst1q_f32 (v + i, y);
+                }
+                for (; i < end; ++i, ++at)
+                {
+                    const float held = ring[at], y = held - 0.6f * v[i];
+                    ring[at] = v[i] + 0.6f * y;
+                    v[i] = y;
+                }
+                at = at == apSize[a] ? 0 : at;
+            }
+            apW[a] = at;
+        }
+        // The taps, swung by the modulation, and each line's damping: four lines side by side.
+        const auto one = vdupq_n_f32 (1.0f);
+        for (int g = 0; g < 2; ++g)
+        {
+            const int k = 4 * g;
+            const uint32_t starts[] = { (uint32_t) (uintptr_t) buf[k].data(), (uint32_t) (uintptr_t) buf[k + 1].data(),
+                                        (uint32_t) (uintptr_t) buf[k + 2].data(), (uint32_t) (uintptr_t) buf[k + 3].data() };
+            const auto start = vld1q_u32 (starts);
+            const auto step = vld1q_f32 (modInc + k), length = vcvtq_f32_s32 (vld1q_s32 (len + k)), whole = vcvtq_f32_s32 (vld1q_s32 (size + k));
+            auto p = vld1q_f32 (modPh + k), head = vcvtq_f32_s32 (vld1q_s32 (w + k)), damped = vld1q_f32 (lp + k);
+            const float half = modDepth * 0.5f, damp = dampA;
+            for (int i = 0; i < n; ++i)
+            {
+                p = advance (p, step);
+                // sin2pi on a wrapped phase. Fold the middle half directly.
+                auto x = vbslq_f32 (vcgtq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.25f))), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
+                x = vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.75f))), vsubq_f32 (p, one), x);
+                const auto t = vmulq_n_f32 (x, 2.0f * pi);
+                const auto t2 = vmulq_f32 (t, t);
+                auto y = vmlaq_n_f32 (vdupq_n_f32 (sinC5), t2, sinC7);
+                y = vmlaq_f32 (vdupq_n_f32 (sinC3), t2, y);
+                y = vmlaq_f32 (vdupq_n_f32 (sinC1), t2, y);
+                // At Mod 0 the swing is exactly nothing; the phases still run, so Mod turned up later is as it was.
+                auto at = vsubq_f32 (head, vmlaq_n_f32 (length, vmlaq_f32 (one, t, y), half));
+                // An exact cancellation gives +0, so the sign bit says whether it is before the line's start.
+                const auto before = vreinterpretq_u32_s32 (vshrq_n_s32 (phaseBits (at), 31));
+                at = vaddq_f32 (at, vreinterpretq_f32_u32 (vandq_u32 (vreinterpretq_u32_f32 (whole), before)));
+                const auto first = vcvtq_s32_f32 (at);
+                const auto part = vsubq_f32 (at, vcvtq_f32_s32 (first));
+                const auto where = vaddq_u32 (start, vshlq_n_u32 (vreinterpretq_u32_s32 (first), 2));
+                const float *t0, *t1, *t2_, *t3;
+                asm ("vmov %0, %1, %P2" : "=r"(t0), "=r"(t1) : "w"(vget_low_u32 (where)));
+                asm ("vmov %0, %1, %P2" : "=r"(t2_), "=r"(t3) : "w"(vget_high_u32 (where)));
+                const auto taps = vtrnq_f32 (vcombine_f32 (vld1_f32 (t0), vld1_f32 (t2_)), vcombine_f32 (vld1_f32 (t1), vld1_f32 (t3)));
+                const auto read = vmlaq_f32 (taps.val[0], part, vsubq_f32 (taps.val[1], taps.val[0]));
+                damped = vmlaq_n_f32 (damped, vsubq_f32 (read, damped), damp);
+                vst1q_f32 (d[g][i], damped);
+                head = vaddq_f32 (head, one);
+                head = vreinterpretq_f32_u32 (vbicq_u32 (vreinterpretq_u32_f32 (head), vceqq_s32 (phaseBits (head), phaseBits (whole))));
+            }
+            vst1q_f32 (modPh + k, p);
+            vst1q_f32 (lp + k, damped);
+        }
+        // Where each line takes its next samples: in place, or here first when they run past its end or its guards.
+        alignas (16) float aside[lines][16];
+        float* to[lines];
+        bool direct = true;
+        for (int i = 0; i < lines; ++i)
+            direct &= (unsigned) (w[i] - 2) <= (unsigned) (size[i] - n - 2);
+        for (int i = 0; i < lines; ++i)
+            to[i] = direct ? buf[i].data() + w[i] : aside[i];
+        alignas (16) uint16_t still[16];
+        for (int i = 0; i < n; i += 4)
+        {
+            const auto a = vld4q_f32 (d[0][i]), b = vld4q_f32 (d[1][i]);
+            auto sum = vaddq_f32 (vaddq_f32 (vaddq_f32 (vaddq_f32 (vdupq_n_f32 (0.0f), a.val[0]), a.val[1]), a.val[2]), a.val[3]);
+            sum = vaddq_f32 (vaddq_f32 (vaddq_f32 (vaddq_f32 (sum, b.val[0]), b.val[1]), b.val[2]), b.val[3]);
+            sum = vmulq_n_f32 (sum, 2.0f / (float) lines);
+            const auto fresh = vmulq_n_f32 (vld1q_f32 (v + i), 0.35f);
+            auto into = [&] (int k, float32x4_t from) {
+                const auto back = vmulq_n_f32 (vsubq_f32 (from, sum), g[k]);
+                vst1q_f32 (to[k] + i, k & 1 ? vsubq_f32 (back, fresh) : vaddq_f32 (back, fresh));
+            };
+            into (0, a.val[0]), into (1, a.val[1]), into (2, a.val[2]), into (3, a.val[3]);
+            into (4, b.val[0]), into (5, b.val[1]), into (6, b.val[2]), into (7, b.val[3]);
+            // Level mutes the return. The feedback network must still decay.
+            const auto l = vmulq_n_f32 (vsubq_f32 (vaddq_f32 (vsubq_f32 (a.val[0], a.val[2]), b.val[0]), b.val[2]), 0.5f);
+            const auto r = vmulq_n_f32 (vsubq_f32 (vaddq_f32 (vsubq_f32 (a.val[1], a.val[3]), b.val[1]), b.val[3]), 0.5f);
+            vst1q_f32 (left + i, vmlaq_n_f32 (vld1q_f32 (left + i), l, level));
+            vst1q_f32 (right + i, vmlaq_n_f32 (vld1q_f32 (right + i), r, level));
+            const auto faint = vcgtq_s32 (phaseBits (vdupq_n_f32 (1e-7f)), phaseBits (vaddq_f32 (vabsq_f32 (l), vabsq_f32 (r))));
+            const auto nothing = vceqq_s32 (vshlq_n_s32 (phaseBits (vld1q_f32 (in + i)), 1), vdupq_n_s32 (0));
+            vst1_u16 (still + i, vmovn_u32 (vandq_u32 (faint, nothing)));
+        }
+        for (int i = 0; i < lines; ++i)
+        {
+            if (!direct)
+                for (int j = 0, at = w[i]; j < n; ++j, at = at == size[i] ? 0 : at)
+                {
+                    buf[i][(size_t) at] = aside[i][j];
+                    if (at < 2)
+                        buf[i][(size_t) (size[i] + at)] = aside[i][j]; // the guards keep up
+                    ++at;
+                }
+            w[i] += n;
+            w[i] -= w[i] >= size[i] ? size[i] : 0;
+        }
+        int run = n;
+        while (run > 0 && still[run - 1])
+            --run;
+        quiet = (run ? 0 : quiet) + n - run;
+    }
 #endif
 
     // Adds the reverb of `in` (n samples) to left and right. Asleep, it wakes on the first sample sent; it falls
     // asleep on the sample its tail has been silent long enough.
-    void process (const float* in, float* left, float* right, int n)
+    FOUNDRY_PLACE (39) void process (const float* in, float* left, float* right, int n)
     {
         int s = 0;
         if (asleep)
@@ -200,6 +345,14 @@ struct Reverb
             if (vectorMod && preW + (n - s) <= preDelay)
                 return fillPreDelay (in + s, left + s, right + s, n - s);
             empty = false;
+        }
+        // Groups of four as far as the tail cannot end in them: it ends on its very sample, below.
+        const int run = (n - s) & ~3;
+        if (vectorMod && run && quiet + run <= sleepAfter)
+        {
+            block (in + s, left + s, right + s, run);
+            if ((s += run) == n)
+                return;
         }
 #endif
         float* line[lines];
@@ -304,6 +457,9 @@ struct Delay
     // silence those slept samples would have written, without zeroing the whole reach in one call.
     int real = 1;
     bool asleep = true;
+#ifdef FOUNDRY_NEON
+    bool vectorMod = false;
+#endif
     float rate = 48000.0f;
 
     void prepare (float sampleRate)
@@ -369,10 +525,84 @@ struct Delay
         return b[(size_t) i0] + frac * (b[(size_t) i0 + 1] - b[(size_t) i0]);
     }
 #ifdef FOUNDRY_NEON
+    // Up to a tick of the echoes, in groups of four samples: the same sums in the same order as below, the two sides
+    // side by side. Counts the silent samples in `quiet`.
+    // Neither end of the line comes up in them, nor the silence slept through (Tape's wow reads up to 0.3 % further back).
+    bool settled (int n) const { return w >= 2 && w + n <= size && higher (cur, target) * 1.004f + 8.0f <= (float) real; }
+    template <int kind> [[gnu::always_inline]] void echoes (const float* in, float* left, float* right, float* rev, int n)
+    {
+        alignas (16) float y[16][2];
+        const auto tone = toneA, cut = hpA, fb = feedback, goal = target;
+        const float sides[] = { lpL, lpR, hpL, hpR };
+        auto low = vld1_f32 (sides), high = vld1_f32 (sides + 2);
+        float at = cur, head = (float) w;
+        const float whole = (float) size;
+        float *const a = bl.data(), *const b = br.data();
+        for (int i = 0; i < n; ++i)
+        {
+            at += (goal - at) * 0.0007f;
+            float back = at;
+            if constexpr (kind == 2)
+            {
+                wow += wowInc;
+                wow -= wow >= 1.0f ? 1.0f : 0.0f;
+                back *= 1.0f + 0.003f * sin2piNearest (wow);
+            }
+            float place = head - back;
+            head += 1.0f;
+            place += place < 0.0f ? whole : 0.0f;
+            const int first = (int) place;
+            const float part = place - (float) first;
+            const auto l = vld1_f32 (a + first), r = kind == 1 ? vld1_f32 (b + first) : l;
+            const auto taps = vtrn_f32 (l, r);
+            const auto echo = vmla_n_f32 (taps.val[0], vsub_f32 (taps.val[1], taps.val[0]), part);
+            vst1_f32 (y[i], echo);
+            low = vmla_n_f32 (low, vsub_f32 (echo, low), tone);
+            high = vmla_n_f32 (high, vsub_f32 (low, high), cut);
+            const auto f = vsub_f32 (low, high);
+            if constexpr (kind == 1)
+            {
+                // The right line takes the product alone. Adding -0 leaves any number as it is, its sign too.
+                const auto out = vmla_n_f32 (vld1_lane_f32 (in + i, vdup_n_f32 (-0.0f), 0), vrev64_f32 (f), fb);
+                vst1_lane_f32 (a + w + i, out, 0);
+                vst1_lane_f32 (b + w + i, out, 1);
+            }
+            else
+            {
+                // The write head and history length advance for both channels.
+                b[w + i] = 0.0f;
+                const float fl = vget_lane_f32 (f, 0);
+                a[w + i] = kind == 2 ? in[i] + fb * tanhFast (1.2f * fl) * 0.95f : in[i] + fb * fl;
+            }
+        }
+        cur = at;
+        lpL = vget_lane_f32 (low, 0), lpR = vget_lane_f32 (low, 1);
+        hpL = vget_lane_f32 (high, 0), hpR = vget_lane_f32 (high, 1);
+        w = w + n == size ? 0 : w + n;
+        real = std::min (real + n, size);
+        alignas (16) uint16_t still[16];
+        for (int i = 0; i < n; i += 4)
+        {
+            const auto e = vld2q_f32 (y[i]);
+            vst1q_f32 (left + i, vmlaq_n_f32 (vld1q_f32 (left + i), e.val[0], level));
+            vst1q_f32 (right + i, vmlaq_n_f32 (vld1q_f32 (right + i), e.val[1], level));
+            vst1q_f32 (rev + i, vmlaq_n_f32 (vld1q_f32 (rev + i), vmulq_n_f32 (vaddq_f32 (e.val[0], e.val[1]), 0.5f), toRev));
+            const auto faint = vcgtq_s32 (phaseBits (vdupq_n_f32 (1e-7f)), phaseBits (vaddq_f32 (vabsq_f32 (e.val[0]), vabsq_f32 (e.val[1]))));
+            const auto nothing = vceqq_s32 (vshlq_n_s32 (phaseBits (vld1q_f32 (in + i)), 1), vdupq_n_s32 (0));
+            vst1_u16 (still + i, vmovn_u32 (vandq_u32 (faint, nothing)));
+        }
+        int run = n;
+        while (run > 0 && still[run - 1])
+            --run;
+        quiet = (run ? 0 : quiet) + n - run;
+    }
+    FOUNDRY_HOT_MEMBER (61, void, clean, (const float* in, float* left, float* right, float* rev, int n), (in, left, right, rev, n)) { echoes<0> (in, left, right, rev, n); }
+    FOUNDRY_HOT_MEMBER (43, void, pingPong, (const float* in, float* left, float* right, float* rev, int n), (in, left, right, rev, n)) { echoes<1> (in, left, right, rev, n); }
+    FOUNDRY_HOT_MEMBER (62, void, tape, (const float* in, float* left, float* right, float* rev, int n), (in, left, right, rev, n)) { echoes<2> (in, left, right, rev, n); }
     // Ping-pong delay (mode 1, the default) apart, so the generic loop keeps
     // its shape: the same echoes in the same order. ARMv7 only, as the
     // voice outlines.
-    [[gnu::noinline]] void processPingPong (const float* in, float* left, float* right, float* rev, int n, int s)
+    [[gnu::noinline]] FOUNDRY_PLACE (70) void processPingPong (const float* in, float* left, float* right, float* rev, int n, int s)
     {
         for (; s < n; ++s)
         {
@@ -416,7 +646,7 @@ struct Delay
     }
 #endif
     // Adds the echoes of `in` to left and right, and Delay > Reverb's share of them to `rev`.
-    void process (const float* in, float* left, float* right, float* rev, int n)
+    FOUNDRY_PLACE (42) void process (const float* in, float* left, float* right, float* rev, int n)
     {
         int s = 0;
         if (asleep)
@@ -429,6 +659,15 @@ struct Delay
             cur = target;
         }
 #ifdef FOUNDRY_NEON
+        // Groups of four as far as nothing asks for a sample at a time.
+        const int run = (n - s) & ~3;
+        if (vectorMod && run && quiet + run <= sleepAfter && settled (run))
+        {
+            const auto run4 = mode == 1 ? &Delay::pingPong : mode == 2 ? &Delay::tape : &Delay::clean;
+            (this->*run4) (in + s, left + s, right + s, rev + s, run);
+            if ((s += run) == n)
+                return;
+        }
         if (mode == 1)
             processPingPong (in, left, right, rev, n, s);
         else

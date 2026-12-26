@@ -798,7 +798,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     auto& p = of (plugin);
     [[maybe_unused]] FlushDenormals flush;
 #ifdef FOUNDRY_NEON
-    p.engine.sh.neon = p.engine.reverb.vectorMod = neonAudioMode();
+    p.engine.sh.neon = p.engine.reverb.vectorMod = p.engine.delay.vectorMod = neonAudioMode();
 #endif
     const uint32_t frames = process->frames_count;
     if (process->audio_outputs_count < 1 || process->audio_outputs[0].channel_count < 1)

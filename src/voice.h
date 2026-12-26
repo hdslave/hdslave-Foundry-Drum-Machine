@@ -54,6 +54,16 @@ struct Shared
 #endif
 #ifdef FOUNDRY_SP16
     WaveRates wave;
+    // How a cut-off voice's last sample eases out: 2 ms, whatever the voice. Kept as dcPole is.
+    float declick = 0.0f;
+    float declickStep()
+    {
+        if (!neon)
+            return std::exp (-invRate / 0.002f);
+        if (declick == 0.0f)
+            declick = std::exp (-invRate / 0.002f);
+        return declick;
+    }
 #endif
 };
 #ifdef FOUNDRY_SP16
@@ -93,6 +103,20 @@ inline float rails (float y)
     const float c = 1.0f + 0.4f * tanhFast ((a - 1.0f) * 2.5f);
     return y < 0.0f ? -c : c;
 }
+
+// A resonator's pitch, and its radius if that follows. `nearest`: the audio thread rounds to nearest (Shared::neon), so
+// it needs no call into the maths library. A macro, because the other editions compile to other bytes with a function here.
+#ifdef FOUNDRY_NEON
+inline void tuneRing (Resonator& ring, bool nearest, float cycles) { nearest ? ring.tuneNearest (cycles) : ring.tune (cycles); }
+inline void tuneRing (Resonator& ring, bool nearest, float cycles, float radius)
+{
+    ring.r = radius;
+    tuneRing (ring, nearest, cycles);
+}
+#define FOUNDRY_TUNE(ring, nearest, ...) tuneRing (ring, nearest, __VA_ARGS__)
+#else
+#define FOUNDRY_TUNE(ring, nearest, ...) ring.tune (__VA_ARGS__)
+#endif
 
 struct Voice
 {
@@ -253,12 +277,20 @@ struct Voice
             return 0.0f;
         const double rateBeats = lfoRateBeats[(int) p[V::lfoRate]];
         const double phase = sh.lfoBeats / rateBeats;
+#ifdef FOUNDRY_NEON
+        const double cycle = phase > 0.0 && phase < 0x1p31 ? (double) (int32_t) phase : std::floor (phase);
+#else
         const double cycle = std::floor (phase);
+#endif
         const float t = (float) (phase - cycle);
         float w = 0.0f;
         switch ((int) p[V::lfoWave])
         {
+#ifdef FOUNDRY_NEON
+            case 0: w = sh.neon ? sin2piNearest (t) : sin2pi (t); break;
+#else
             case 0: w = sin2pi (t); break;
+#endif
             case 1: w = 1.0f - 4.0f * std::fabs (t - 0.5f); break;
             case 2: w = 1.0f - 2.0f * t; break;
             case 3: w = t < 0.5f ? 1.0f : -1.0f; break;
@@ -293,14 +325,14 @@ struct Voice
         const float k = 2.0f - 1.95f * p[V::reso];
         if (p[V::cutoff] != cutoffKnob)
             cutoffKnob = p[V::cutoff], cutoffBase = cutoffHz (cutoffKnob);
-        const float hz = cutoffBase * exp2Fast (clampf (octaves, -12.0f, 12.0f));
+        const float hz = cutoffBase * exp2Fast (clampf (octaves, -12.0f, 12.0f), sh.neon);
         if (hz != fltHz || k != fltK || sh.rate != fltRate) // the same corner again needs no new coefficients
             fltHz = hz, fltK = k, fltRate = sh.rate, flt.setHz (hz, k, sh.rate);
         fenv *= fenvTick;
     }
 
     // The tick: the LFO, the filter, the bend and drive amounts, the mix gains.
-    void control (const Shared& sh, bool fresh)
+    FOUNDRY_PLACE (41) void control (const Shared& sh, bool fresh)
     {
 #ifndef FOUNDRY_NEON
         // A settled voice may still have a moving filter envelope or cutoff
@@ -324,11 +356,15 @@ struct Voice
         }
 #endif
         lfo = lfoValue (sh);
-        const float pitchMul = target == lfoTune ? exp2Fast (lfo) : 1.0f;
+        const float pitchMul = target == lfoTune ? exp2Fast (lfo, sh.neon) : 1.0f;
         if (pitchMul != lfoPitch)
         {
             lfoPitch = pitchMul;
+#ifdef FOUNDRY_NEON
+            retune (sh.neon);
+#else
             retune();
+#endif
         }
         // Bend: its type (a place between four characters) and depth.
         bendDepth = clampf (p[V::bend] + (target == lfoBend ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
@@ -341,7 +377,7 @@ struct Voice
         if (bendOn)
         {
             bendPos = clampf (p[V::bendType], 0.0f, 1.0f) * 3.0f;
-            bendQuant = exp2Fast (12.0f - 10.0f * bendDepth);
+            bendQuant = exp2Fast (12.0f - 10.0f * bendDepth, sh.neon);
             bendHold = 1.0f + 31.0f * bendDepth;
         }
         const float drive = clampf (p[V::drive] + (target == lfoDrive ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
@@ -391,7 +427,11 @@ struct Voice
         if (fading || draining)
         {
             clearState(); // a choked voice's tail is gone, not back at full,
+#ifdef FOUNDRY_SP16
+            declick = lastOut, declickCoef = sh.declickStep(); // and its last sample eases out
+#else
             declick = lastOut, declickCoef = std::exp (-sh.invRate / 0.002f); // and its last sample eases out
+#endif
         }
         fading = draining = false;
         fade = 1.0f;
@@ -432,9 +472,9 @@ struct Voice
 #endif
         {
             lfo = lfoValue (sh);
-            lfoPitch = lfoTarget() == lfoTune ? exp2Fast (lfo) : 1.0f;
+            lfoPitch = lfoTarget() == lfoTune ? exp2Fast (lfo, sh.neon) : 1.0f;
             if (lfoTarget() == lfoDecay)
-                decayMul = exp2Fast (1.5f * lfo);
+                decayMul = exp2Fast (1.5f * lfo, sh.neon);
         }
         const float semis = p[V::tune] + sh.kitTune + transpose;
 #ifdef FOUNDRY_NEON
@@ -467,7 +507,7 @@ struct Voice
             lastDecay = decay;
             lastKitDecay = sh.kitDecay;
 #else
-            hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f));
+            hz = spec->hz[model] * exp2Fast (semis * (1.0f / 12.0f), sh.neon);
             const float decay = decaySeconds (decayMul) * sh.kitDecay;
 #endif
             switch (type)
@@ -564,7 +604,7 @@ struct Voice
     // --- Rendering ------------------------------------------------------------------------------------------------
     // n samples of this voice into `out`, then the shared chain. Turns itself off when done, looked at only where a
     // tick ends (`tickEnd`), so the sample it stops on does not depend on how the host cut its blocks.
-    void render (float* out, int n, const Shared& sh, bool tickEnd)
+    FOUNDRY_PLACE (76) void render (float* out, int n, const Shared& sh, bool tickEnd)
     {
         // Once the source finishes, flush the processing chain with silence. Advancing
         // oscillators or noise here would change the start of the next strike.
@@ -643,7 +683,11 @@ struct Voice
 
     // The LFO moved the pitch: oscillators, resonators and filters that are not retuned every sample take the new one.
     // (The kick, the 808 and 606 toms and the 909 VCOs read it each sample.)
+#ifdef FOUNDRY_NEON
+    FOUNDRY_PLACE (44) void retune (bool nearest)
+#else
     void retune()
+#endif
     {
         const float c = hz * lfoPitch * invRate;
         switch (type)
@@ -651,14 +695,14 @@ struct Voice
             case Type::snare:
                 if (model != m909)
                 {
-                    res[0].tune (c * (1.0f + bendMul * penv));
-                    res[1].tune (c * (1.0f + bendMul * penv) * ratio);
+                    FOUNDRY_TUNE (res[0], nearest, c * (1.0f + bendMul * penv));
+                    FOUNDRY_TUNE (res[1], nearest, c * (1.0f + bendMul * penv) * ratio);
                 }
                 break;
             case Type::rim:
-                res[0].tune (c * x[3]);
-                res[1].tune (c * ratio);
-                res[2].tune (c * 4.5f * x[4]);
+                FOUNDRY_TUNE (res[0], nearest, c * x[3]);
+                FOUNDRY_TUNE (res[1], nearest, c * ratio);
+                FOUNDRY_TUNE (res[2], nearest, c * 4.5f * x[4]);
                 break;
             case Type::clap:
                 f[0].setHz (hz * lfoPitch * clapShift, f[0].k, rate);
@@ -672,12 +716,17 @@ struct Voice
                 break;
             case Type::cowbell: dt[0] = c, dt[1] = c * ratio, dt[2] = c * x[6], dt[3] = c * x[5]; break;
             case Type::clave:
-                res[0].tune (c);
-                res[1].tune (c * 1.47f);
+                FOUNDRY_TUNE (res[0], nearest, c);
+                FOUNDRY_TUNE (res[1], nearest, c * 1.47f);
                 break;
             case Type::maraca:
+#ifdef FOUNDRY_NEON
+                f[0].setHz (hz * lfoPitch * exp2Fast (slot (1), nearest), 1.2f, rate);
+                f[1].setHz (hz * lfoPitch * exp2Fast (slot (1), nearest) * 1.3f, 0.4f, rate);
+#else
                 f[0].setHz (hz * lfoPitch * exp2Fast (slot (1)), 1.2f, rate);
                 f[1].setHz (hz * lfoPitch * exp2Fast (slot (1)) * 1.3f, 0.4f, rate);
+#endif
                 break;
             default: break;
         }
@@ -709,9 +758,9 @@ struct Voice
         penv = 1.0f;
         if (!sameCircuit)
         {
-            x[6] = exp2Fast (1.5f * slot (6)); // transient time multiplier
+            x[6] = exp2Fast (1.5f * slot (6), sh.neon); // transient time multiplier
             x[0] = slot (4);
-            lpa[0] = onePoleCoef (300.0f * exp2Fast (5.0f * tone), sh.rate);
+            lpa[0] = onePoleCoef (300.0f * exp2Fast (5.0f * tone, sh.neon), sh.rate);
         }
         if (model == m909)
         {
@@ -762,11 +811,11 @@ struct Voice
             x[4] = 0.05f * (1.0f + skew);
             if (!sameShape)
                 res[1].r = decayCoef ((0.015f + 0.06f * time) * x[6], sh.rate);
-            res[1].tune (hz * lfoPitch * 2.15f * invRate);
+            FOUNDRY_TUNE (res[1], sh.neon, hz * lfoPitch * 2.15f * invRate);
             res[1].strike (amp * attack * (1.2f * (1.0f + punch)));
         }
         lastFc = hz * lfoPitch * (1.0f + bendMul) * invRate;
-        res[0].tune (lastFc);
+        FOUNDRY_TUNE (res[0], sh.neon, lastFc);
     }
     [[gnu::always_inline]] bool renderKick (float* out, int n)
     {
@@ -845,22 +894,22 @@ struct Voice
             if (model == m909)
                 res[2].r = decayCoef (decay * 0.6f * ringOf (2), sh.rate);
             x[0] = 0.6f + 0.6f * body;
-            x[1] = 1.2f * exp2Fast (0.8f * tone);
+            x[1] = 1.2f * exp2Fast (0.8f * tone, sh.neon);
             x[2] = slot (3);
             ec[0] = vca ? decayCoef (decay, sh.rate) : 1.0f;
             ec[1] = decayCoef (model == m808 ? 0.012f : 0.008f, sh.rate);
             ec[2] = decayCoef (0.0012f, sh.rate);
             f[0].setHz (model == m808 ? 3000.0f : 1000.0f, model == m808 ? 1.4f : 0.7f, sh.rate);
-            f[1].setHz (250.0f * exp2Fast (1.5f * tone), 1.2f, sh.rate);
+            f[1].setHz (250.0f * exp2Fast (1.5f * tone, sh.neon), 1.2f, sh.rate);
         }
         const float c = hz * lfoPitch * invRate;
-        res[0].tune (c * x[3]);
-        res[1].tune (c * ratio);
+        FOUNDRY_TUNE (res[0], sh.neon, c * x[3]);
+        FOUNDRY_TUNE (res[1], sh.neon, c * ratio);
         res[0].strike (amp * (0.4f + body));
         res[1].strike (amp);
         if (model == m909)
         {
-            res[2].tune (c * 4.5f * x[4]);
+            FOUNDRY_TUNE (res[2], sh.neon, c * 4.5f * x[4]);
             res[2].strike (amp * 0.6f);
         }
         else
@@ -938,13 +987,13 @@ struct Voice
         const float tone = slot (0), snappy = slot (1);
         const float mix = clampf (slot (4) + (model == m808 ? tone : 0.0f), -1.0f, 1.0f);
         static constexpr float ratios[] = { 1.89f, 1.38f, 1.5f }, pitchOct[] = { 0.3f, 1.0f, 0.6f };
-        ratio = ratios[model] * exp2Fast (0.5f * slot (3));
-        bendMul = exp2Fast (pitchOct[model] * slot (5)) - 1.0f;
+        ratio = ratios[model] * exp2Fast (0.5f * slot (3), sh.neon);
+        bendMul = exp2Fast (pitchOct[model] * slot (5), sh.neon) - 1.0f;
         if (!sameCircuit)
             pcoef = decayCoef (0.004f * std::pow (40.0f, slot (6)), sh.rate);
         penv = 1.0f;
         x[0] = (model == m909 ? 0.75f : 0.55f) * lower (1.0f, 1.0f - mix);
-        x[1] = model == m909 ? 0.55f * lower (1.0f, 1.0f + mix) : (model == m808 ? 0.05f : 0.04f) * exp2Fast (3.0f * mix);
+        x[1] = model == m909 ? 0.55f * lower (1.0f, 1.0f + mix) : (model == m808 ? 0.05f : 0.04f) * exp2Fast (3.0f * mix, sh.neon);
         x[2] = slot (7);
         if (model == m909)
         {
@@ -961,8 +1010,8 @@ struct Voice
         else
         {
             const float c = hz * lfoPitch * (1.0f + bendMul) * invRate;
-            res[0].tune (c, sameShape ? res[0].r : decayCoef (decay, sh.rate));
-            res[1].tune (c * ratio, sameShape ? res[1].r : decayCoef (decay * 0.55f, sh.rate));
+            FOUNDRY_TUNE (res[0], sh.neon, c, sameShape ? res[0].r : decayCoef (decay, sh.rate));
+            FOUNDRY_TUNE (res[1], sh.neon, c * ratio, sameShape ? res[1].r : decayCoef (decay * 0.55f, sh.rate));
             res[0].strike (amp);
             res[1].strike (amp);
         }
@@ -988,7 +1037,7 @@ struct Voice
         }
         else
         {
-            f[0].setHz (2500.0f * exp2Fast (tone), 1.0f, sh.rate);
+            f[0].setHz (2500.0f * exp2Fast (tone, sh.neon), 1.0f, sh.rate);
             f[1].setHz (11000.0f, 1.4f, sh.rate);
             f[2].setHz (120.0f, 1.4f, sh.rate);
         }
@@ -996,7 +1045,7 @@ struct Voice
 #ifdef FOUNDRY_NEON
     // The 909 snare apart, so the generic snare loop keeps its shape: the
     // same samples in the same order. ARMv7 only, as the other outlines.
-    [[gnu::noinline]] void renderSnare909 (float* out, int n)
+    [[gnu::noinline]] FOUNDRY_PLACE (73) void renderSnare909 (float* out, int n)
     {
         const float base = hz * lfoPitch * invRate;
         for (int i = 0; i < n; ++i)
@@ -1119,7 +1168,7 @@ struct Voice
         x[0] = lower (1.0f, 1.0f - slot (3)) * 1.6f;
         x[1] = lower (1.0f, 1.0f + slot (3)) * 1.2f;
         const float q = 1.2f + 3.5f * slot (5), size = slot (6);
-        clapShift = size < 0.0f ? exp2Fast (-0.7f * size) : 1.0f;
+        clapShift = size < 0.0f ? exp2Fast (-0.7f * size, sh.neon) : 1.0f;
         const float centre = hz * lfoPitch * clapShift;
         f[0].setHz (centre, 1.0f / q, sh.rate);
         f[1].setHz (centre * 0.55f, 1.0f / (0.7f * q), sh.rate);
@@ -1170,7 +1219,7 @@ struct Voice
         const float pe = slot (3), pd = slot (4);
         if (!sameCircuit)
         {
-            ratio = 1.5f * exp2Fast (0.5f * slot (5));
+            ratio = 1.5f * exp2Fast (0.5f * slot (5), sh.neon);
             const float mix = slot (6);
             x[0] = lower (1.0f, 1.0f - mix);
             x[1] = 0.8f * lower (1.0f, 1.0f + mix);
@@ -1183,7 +1232,7 @@ struct Voice
             res[0].clear(), res[1].clear(); // as the kick's: the networks rest here, so they start empty back there
             if (!sameCircuit)
             {
-                bendMul = exp2Fast (1.4f * pe) - 1.0f;
+                bendMul = exp2Fast (1.4f * pe, sh.neon) - 1.0f;
                 pcoef = decayCoef (0.02f * std::pow (30.0f, pd), sh.rate);
             }
             penv = 1.0f;
@@ -1210,8 +1259,8 @@ struct Voice
                 res[1].clear(); // Osc Mix at -1: no second network, nothing of one left ringing unheard
             count = 0;
             const float c = hz * lfoPitch * invRate * (1.0f + x[5] * 0.75f * res[0].size() + x[6]);
-            res[0].tune (c);
-            res[1].tune (c * ratio);
+            FOUNDRY_TUNE (res[0], sh.neon, c);
+            FOUNDRY_TUNE (res[1], sh.neon, c * ratio);
         }
         e[1] = amp * slot (0) * 0.5f;
         e[2] = 1.2f * amp * slot (9);
@@ -1228,9 +1277,9 @@ struct Voice
         const float tone = slot (10);
         x[8] = tone < 0.0f ? 1.0f : tone > 0.0f ? 2.0f : 0.0f;
         if (tone < 0.0f)
-            f[3].setHz (20000.0f * exp2Fast (5.64f * tone), 0.9f, sh.rate);
+            f[3].setHz (20000.0f * exp2Fast (5.64f * tone, sh.neon), 0.9f, sh.rate);
         else if (tone > 0.0f)
-            f[3].setHz (20.0f * exp2Fast (5.32f * tone), 0.9f, sh.rate);
+            f[3].setHz (20.0f * exp2Fast (5.32f * tone, sh.neon), 0.9f, sh.rate);
     }
     // The 909 toms' loop without the waveshape, apart so the generic tom
     // loop keeps its shape: the same samples in the same order.
@@ -1472,12 +1521,12 @@ struct Voice
         x[13] = 1.0f / (1.0f - knee);
         if (model == m909)
         {
-            quant = exp2Fast (5.0f - 3.0f * err);
+            quant = exp2Fast (5.0f - 3.0f * err, sh.neon);
             x[9] = spec->knee[m909] > 0.0f ? 1.0f : 0.0f; // the VCA's envelope held before it falls (the crash)
             if (x[9] == 0.0f)
                 x[10] = 0.0f;
-            f[0].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone), 1.4f, sh.rate);
-            f[3].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone), 1.4f, sh.rate);
+            f[0].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone, sh.neon), 1.4f, sh.rate);
+            f[3].setHz ((cymbal ? 2000.0f : 3000.0f) * exp2Fast (tone, sh.neon), 1.4f, sh.rate);
             f[1].setHz (500.0f * std::pow (4.0f, slot (2) - 0.5f), 0.5f, sh.rate);
             x[4] = cymbal ? 0.6f * higher (0.0f, slot (1) + 0.5f) : 0.0f; // the body band's share
             f[2].setHz (cymbal ? spec->aux : 14000.0f, 1.3f, sh.rate); // the DAC's low pass (the ride's brighter)
@@ -1485,12 +1534,12 @@ struct Voice
             return;
         }
         x[6] = err;
-        quant = exp2Fast (11.0f - 7.0f * err);
+        quant = exp2Fast (11.0f - 7.0f * err, sh.neon);
         holdLen = 1 + (int32_t) (err * 3.0f);
         x[7] = swingDrive[model];
         // Keep the 7 kHz differentiator coefficient rounded at the host's precision.
         x[8] = 1.0f / (2.0f * std::sin (pi * std::fmin (7000.0f, 0.4f * sh.rate) * invRate));
-        const float shift = exp2Fast (1.2f * (cymbal ? 0.0f : tone));
+        const float shift = exp2Fast (1.2f * (cymbal ? 0.0f : tone), sh.neon);
         if (model == m808)
         {
             if (! cymbal)
@@ -1501,7 +1550,7 @@ struct Voice
             else
             {
                 const float q = 2.0f * std::pow (4.0f, slot (1));
-                f[0].setHz (3440.0f * exp2Fast (2.0f * (slot (2) - 0.5f)), 1.0f / q, sh.rate);
+                f[0].setHz (3440.0f * exp2Fast (2.0f * (slot (2) - 0.5f), sh.neon), 1.0f / q, sh.rate);
                 f[1].setHz (7100.0f, 1.0f / 2.0f, sh.rate);
                 f[2].setHz (2200.0f, 1.4f, sh.rate);
                 f[3].setHz (5000.0f, 1.4f, sh.rate);
@@ -1513,7 +1562,7 @@ struct Voice
         }
         else
         {
-            const float lift = exp2Fast (1.2f * tone);
+            const float lift = exp2Fast (1.2f * tone, sh.neon);
             f[0].setHz ((cymbal ? 6000.0f : 7000.0f) * lift, 0.33f, sh.rate);
             f[1].setHz ((cymbal ? 8000.0f : 9000.0f) * lift, 1.4f, sh.rate);
             f[2].setHz (5000.0f * lift, 1.4f, sh.rate);
@@ -1524,7 +1573,7 @@ struct Voice
 
 #ifdef FOUNDRY_NEON
     // Share the division and edge polynomials across the six oscillators.
-    [[gnu::noinline]] static float metalEdge (float phase, float step, float duty)
+    [[gnu::noinline]] FOUNDRY_PLACE (74) static float metalEdge (float phase, float step, float duty)
     {
         return rectAt (phase, step, duty);
     }
@@ -1718,7 +1767,7 @@ struct Voice
 
 #ifdef FOUNDRY_NEON
     // Keep a single copy for the hats and cymbals on ARMv7.
-    [[gnu::noinline]]
+    [[gnu::noinline]] FOUNDRY_PLACE (75)
 #else
     [[gnu::always_inline]]
 #endif
@@ -1814,7 +1863,7 @@ struct Voice
         static constexpr float ratios[] = { 1.4815f, 1.4957f, 1.507f }, band[] = { 1000.0f, 1200.0f, 1400.0f };
         if (!sameShape)
         {
-            ratio = ratios[model] * exp2Fast (0.3f * slot (0));
+            ratio = ratios[model] * exp2Fast (0.3f * slot (0), sh.neon);
             const float mix = slot (1);
             x[0] = lower (1.0f, 1.0f - mix);
             x[1] = lower (1.0f, 1.0f + mix);
@@ -1822,9 +1871,9 @@ struct Voice
             x[3] = slot (4);
             x[4] = slot (5);
             x[5] = slot (3);
-            x[6] = exp2Fast (slot (6) * (1.0f / 12.0f));
+            x[6] = exp2Fast (slot (6) * (1.0f / 12.0f), sh.neon);
             x[7] = lower (1.0f, std::fabs (slot (6)) * 2.0f);
-            f[0].setHz (band[model] * 0.9f * exp2Fast (slot (7)), 0.67f, sh.rate);
+            f[0].setHz (band[model] * 0.9f * exp2Fast (slot (7), sh.neon), 0.67f, sh.rate);
             ec[0] = decayCoef (0.09f * sh.kitDecay, sh.rate);
             ec[1] = decayCoef (decay, sh.rate);
         }
@@ -1878,11 +1927,11 @@ struct Voice
             lpa[0] = onePoleCoef (1500.0f, sh.rate);
             x[0] = slot (1);
         }
-        res[0].tune (hz * lfoPitch * invRate);
+        FOUNDRY_TUNE (res[0], sh.neon, hz * lfoPitch * invRate);
         res[0].strike (amp);
         if (model == m909)
         {
-            res[1].tune (hz * lfoPitch * 1.47f * invRate);
+            FOUNDRY_TUNE (res[1], sh.neon, hz * lfoPitch * 1.47f * invRate);
             res[1].strike (amp * 0.6f);
         }
         else
@@ -1907,7 +1956,7 @@ struct Voice
     // Decay; the 909 style adds a ringing band.
     void hitMaraca (float decay, const Shared& sh)
     {
-        const float corner = hz * lfoPitch * exp2Fast (slot (1));
+        const float corner = hz * lfoPitch * exp2Fast (slot (1), sh.neon);
         f[0].setHz (corner, 1.2f, sh.rate);
         f[1].setHz (corner * 1.3f, 0.4f, sh.rate);
         count = 0;
@@ -2070,3 +2119,7 @@ struct Voice
 #endif
 };
 } // namespace foundry
+
+#ifdef FOUNDRY_NEON
+#include "voice_neon.h"
+#endif

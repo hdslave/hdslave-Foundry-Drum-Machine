@@ -54,6 +54,9 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
   - **LOAD** asks the host for its own sample menu (`org.sixteen.sample-menu/1`). The page's list is for hosts without one.
   - The state names files by their path below the shared folder, or by a whole path when they are kept elsewhere, in a `WAVE` section after the parameter pairs that is written only when a drum has a file. A missing file loads, keeps its path and leaves the synth drum playing.
   - A drum with no file costs nothing and renders the same bits as before. `tests/sp16_waves.h` and `tests/wave_file.cpp` cover all of this.
+- **The SP-16's vector loops.** `src/voice_neon.h`, `Engine::chunkFast` and what it calls, `Reverb::block`, `Delay::echoes` and `WaveVoice::resample` give, to the bit, what the plain loops give.
+  - They run for four samples or more while the audio thread rounds to nearest and flushes subnormals (`Shared::neon`). The plain loops play shorter runs, other rounding modes and the other editions.
+  - A change to the sound goes into both. `make sp16-test` holds 64 random patches to the 0.8.0-sp16.1 build's sound (`tests/sp16_patches.h`).
 - **Drum map.** `drumMapJson` in `src/foundry.cpp` tells hdslaveOS to play the pads as drums (notes 36-51). The SP-16 build leaves it out: DriftOS sets the pads itself, and `clap.note-name` names their keys.
 - **Side-chain key.** A second stereo output port, "SC Key", carries the SC Source voice before its Level. hdslaveOS keys its master compressor from it.
 - **Reference recordings** used for fitting stay in ignored `build/ref/`: never commit them.
