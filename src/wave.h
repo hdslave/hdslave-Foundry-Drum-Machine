@@ -152,13 +152,27 @@ struct WaveVoice
             now += (target - now) * rates.glide;
             if (std::fabs (target - now) < 1e-4f) now = target;
         };
+        const float targetShare = own ? circuitShare (p[V::waveMix]) : 1.0f;
         c0 = c1;
-        glide (share, own ? circuitShare (p[V::waveMix]) : 1.0f);
+#ifdef FOUNDRY_NEON
+        if (share != targetShare)
+            glide (share, targetShare);
+#else
+        glide (share, targetShare);
+#endif
         c1 = share;
         if (!wave)
             return;
+#ifdef FOUNDRY_NEON
+        if (envTick != 1.0f)
+            env *= envTick;
+        const float targetLevel = levelFor (p);
+        if (level != targetLevel)
+            glide (level, targetLevel);
+#else
         env *= envTick;
         glide (level, levelFor (p));
+#endif
         g0 = g1;
         g1 = strength * env * level;
         if (lfo != bend)
@@ -195,7 +209,7 @@ struct WaveVoice
     };
     // `count` frames, a multiple of four, at any speed: `hermite` four at a time. Whole samples make its coefficients
     // exact, so twice each is a sum of integers. Returns the last value.
-    template <bool forward> [[gnu::always_inline]] float resample (float* out, int count, float slope)
+    template <bool forward, bool flat> [[gnu::always_inline]] float resample (float* out, int count, float slope)
     {
         Ramp gain (pos, g0, slope);
         const auto part = (uint32_t) step;
@@ -228,6 +242,12 @@ struct WaveVoice
             place = vaddq_u32 (place, parts);
             return g;
         };
+        auto scale = [&] (float32x4_t x) __attribute__ ((always_inline)) {
+            if constexpr (flat)
+                return vmulq_n_f32 (x, g0);
+            else
+                return vmulq_f32 (x, gain.next());
+        };
         int i = 0;
         for (; i + 8 <= count; i += 8) // two groups at once: one's sums go into the other's waits
         {
@@ -235,8 +255,8 @@ struct WaveVoice
             auto u = vmlaq_f32 (g.c2, g.c3, g.t), v = vmlaq_f32 (h.c2, h.c3, h.t);
             u = vmlaq_f32 (g.c1, u, g.t), v = vmlaq_f32 (h.c1, v, h.t);
             u = vmlaq_f32 (g.b, u, g.t), v = vmlaq_f32 (h.b, v, h.t);
-            u = vmulq_f32 (u, gain.next());
-            last4 = vmulq_f32 (v, gain.next());
+            u = scale (u);
+            last4 = scale (v);
             vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), u));
             vst1q_f32 (out + i + 4, vaddq_f32 (vld1q_f32 (out + i + 4), last4));
         }
@@ -245,7 +265,7 @@ struct WaveVoice
             const auto g = fetch();
             auto u = vmlaq_f32 (g.c2, g.c3, g.t);
             u = vmlaq_f32 (g.b, vmlaq_f32 (g.c1, u, g.t), g.t);
-            last4 = vmulq_f32 (u, gain.next());
+            last4 = scale (u);
             vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), last4));
         }
         at = frame;
@@ -254,7 +274,11 @@ struct WaveVoice
 #endif
 
     // Up to n frames of the file into `out`. Returns how many there were and leaves the last one's value in `last`.
+#ifdef FOUNDRY_NEON
+    [[gnu::noinline, gnu::optimize ("no-prefetch-loop-arrays")]] FOUNDRY_PLACE (58) int play (float* out, int n, [[maybe_unused]] bool nearestFlush)
+#else
     int play (float* out, int n, [[maybe_unused]] bool nearestFlush)
+#endif
     {
         int count = n;
         if (at + step * (uint64_t) (n - 1) >= end)
@@ -269,19 +293,40 @@ struct WaveVoice
         {
             if (copy)
             {
-                Ramp gain (pos, g0, slope);
-                for (; i + 4 <= count; i += 4)
+                if (slope == 0.0f)
                 {
-                    const int16_t* s = from + (int32_t) (at >> 32) * stride;
-                    const auto four = stride > 0 ? vld1_s16 (s) : vrev64_s16 (vld1_s16 (s - 3));
-                    const auto wave4 = vmulq_f32 (vcvtq_f32_s32 (vmovl_s16 (four)), gain.next());
-                    vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), wave4));
-                    y = vgetq_lane_f32 (wave4, 3);
-                    at += 4 * one;
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        const int16_t* s = from + (int32_t) (at >> 32) * stride;
+                        const auto four = stride > 0 ? vld1_s16 (s) : vrev64_s16 (vld1_s16 (s - 3));
+                        const auto wave4 = vmulq_n_f32 (vcvtq_f32_s32 (vmovl_s16 (four)), g0);
+                        vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), wave4));
+                        y = vgetq_lane_f32 (wave4, 3);
+                        at += 4 * one;
+                    }
+                }
+                else
+                {
+                    Ramp gain (pos, g0, slope);
+                    for (; i + 4 <= count; i += 4)
+                    {
+                        const int16_t* s = from + (int32_t) (at >> 32) * stride;
+                        const auto four = stride > 0 ? vld1_s16 (s) : vrev64_s16 (vld1_s16 (s - 3));
+                        const auto wave4 = vmulq_f32 (vcvtq_f32_s32 (vmovl_s16 (four)), gain.next());
+                        vst1q_f32 (out + i, vaddq_f32 (vld1q_f32 (out + i), wave4));
+                        y = vgetq_lane_f32 (wave4, 3);
+                        at += 4 * one;
+                    }
                 }
             }
             else
-                i = count & ~3, y = (stride > 0 ? resample<true> (out, i, slope) : resample<false> (out, i, slope));
+            {
+                i = count & ~3;
+                if (slope == 0.0f)
+                    y = stride > 0 ? resample<true, true> (out, i, slope) : resample<false, true> (out, i, slope);
+                else
+                    y = stride > 0 ? resample<true, false> (out, i, slope) : resample<false, false> (out, i, slope);
+            }
         }
 #endif
         for (; i < count; ++i)
@@ -309,8 +354,14 @@ struct WaveVoice
             int i = 0;
 #ifdef FOUNDRY_NEON
             if (nearestFlush)
-                for (Ramp gain (pos, c0, c1 - c0); i + 4 <= n; i += 4)
-                    vst1q_f32 (out + i, vmulq_f32 (vld1q_f32 (out + i), gain.next()));
+            {
+                if (c0 == c1)
+                    for (; i + 4 <= n; i += 4)
+                        vst1q_f32 (out + i, vmulq_n_f32 (vld1q_f32 (out + i), c0));
+                else
+                    for (Ramp gain (pos, c0, c1 - c0); i + 4 <= n; i += 4)
+                        vst1q_f32 (out + i, vmulq_f32 (vld1q_f32 (out + i), gain.next()));
+            }
 #endif
             for (; i < n; ++i)
                 out[i] *= c0 + ramp (pos + i) * (c1 - c0);
