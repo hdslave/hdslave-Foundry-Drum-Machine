@@ -260,46 +260,35 @@ struct Reverb
             const auto step = vld1q_f32 (modInc + k), length = vcvtq_f32_s32 (vld1q_s32 (len + k)), whole = vcvtq_f32_s32 (vld1q_s32 (size + k));
             auto p = vld1q_f32 (modPh + k), head = vcvtq_f32_s32 (vld1q_s32 (w + k)), damped = vld1q_f32 (lp + k);
             const float half = modDepth * 0.5f, damp = dampA;
-            auto tapLoop = [&] (auto mod) {
-                for (int i = 0; i < n; ++i)
-                {
-                    p = advance (p, step);
-                    float32x4_t at;
-                    if constexpr (decltype (mod)::value)
-                    {
-                        // sin2pi on a wrapped phase. Fold the middle half directly.
-                        auto x = vbslq_f32 (vcgtq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.25f))), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
-                        x = vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.75f))), vsubq_f32 (p, one), x);
-                        const auto t = vmulq_n_f32 (x, 2.0f * pi);
-                        const auto t2 = vmulq_f32 (t, t);
-                        auto y = vmlaq_n_f32 (vdupq_n_f32 (sinC5), t2, sinC7);
-                        y = vmlaq_f32 (vdupq_n_f32 (sinC3), t2, y);
-                        y = vmlaq_f32 (vdupq_n_f32 (sinC1), t2, y);
-                        at = vsubq_f32 (head, vmlaq_n_f32 (length, vmlaq_f32 (one, t, y), half));
-                    }
-                    else
-                        at = vsubq_f32 (head, length);
-                    // An exact cancellation gives +0, so the sign bit says whether it is before the line's start.
-                    const auto before = vreinterpretq_u32_s32 (vshrq_n_s32 (phaseBits (at), 31));
-                    at = vaddq_f32 (at, vreinterpretq_f32_u32 (vandq_u32 (vreinterpretq_u32_f32 (whole), before)));
-                    const auto first = vcvtq_s32_f32 (at);
-                    const auto part = vsubq_f32 (at, vcvtq_f32_s32 (first));
-                    const auto where = vaddq_u32 (start, vshlq_n_u32 (vreinterpretq_u32_s32 (first), 2));
-                    const float *t0, *t1, *t2_, *t3;
-                    asm ("vmov %0, %1, %P2" : "=r"(t0), "=r"(t1) : "w"(vget_low_u32 (where)));
-                    asm ("vmov %0, %1, %P2" : "=r"(t2_), "=r"(t3) : "w"(vget_high_u32 (where)));
-                    const auto taps = vtrnq_f32 (vcombine_f32 (vld1_f32 (t0), vld1_f32 (t2_)), vcombine_f32 (vld1_f32 (t1), vld1_f32 (t3)));
-                    const auto read = vmlaq_f32 (taps.val[0], part, vsubq_f32 (taps.val[1], taps.val[0]));
-                    damped = vmlaq_n_f32 (damped, vsubq_f32 (read, damped), damp);
-                    vst1q_f32 (d[g][i], damped);
-                    head = vaddq_f32 (head, one);
-                    head = vreinterpretq_f32_u32 (vbicq_u32 (vreinterpretq_u32_f32 (head), vceqq_s32 (phaseBits (head), phaseBits (whole))));
-                }
-            };
-            if (half == 0.0f)
-                tapLoop (std::false_type {});
-            else
-                tapLoop (std::true_type {});
+            for (int i = 0; i < n; ++i)
+            {
+                p = advance (p, step);
+                // sin2pi on a wrapped phase. Fold the middle half directly.
+                auto x = vbslq_f32 (vcgtq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.25f))), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
+                x = vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.75f))), vsubq_f32 (p, one), x);
+                const auto t = vmulq_n_f32 (x, 2.0f * pi);
+                const auto t2 = vmulq_f32 (t, t);
+                auto y = vmlaq_n_f32 (vdupq_n_f32 (sinC5), t2, sinC7);
+                y = vmlaq_f32 (vdupq_n_f32 (sinC3), t2, y);
+                y = vmlaq_f32 (vdupq_n_f32 (sinC1), t2, y);
+                // At Mod 0 the swing is exactly nothing; the phases still run, so Mod turned up later is as it was.
+                auto at = vsubq_f32 (head, vmlaq_n_f32 (length, vmlaq_f32 (one, t, y), half));
+                // An exact cancellation gives +0, so the sign bit says whether it is before the line's start.
+                const auto before = vreinterpretq_u32_s32 (vshrq_n_s32 (phaseBits (at), 31));
+                at = vaddq_f32 (at, vreinterpretq_f32_u32 (vandq_u32 (vreinterpretq_u32_f32 (whole), before)));
+                const auto first = vcvtq_s32_f32 (at);
+                const auto part = vsubq_f32 (at, vcvtq_f32_s32 (first));
+                const auto where = vaddq_u32 (start, vshlq_n_u32 (vreinterpretq_u32_s32 (first), 2));
+                const float *t0, *t1, *t2_, *t3;
+                asm ("vmov %0, %1, %P2" : "=r"(t0), "=r"(t1) : "w"(vget_low_u32 (where)));
+                asm ("vmov %0, %1, %P2" : "=r"(t2_), "=r"(t3) : "w"(vget_high_u32 (where)));
+                const auto taps = vtrnq_f32 (vcombine_f32 (vld1_f32 (t0), vld1_f32 (t2_)), vcombine_f32 (vld1_f32 (t1), vld1_f32 (t3)));
+                const auto read = vmlaq_f32 (taps.val[0], part, vsubq_f32 (taps.val[1], taps.val[0]));
+                damped = vmlaq_n_f32 (damped, vsubq_f32 (read, damped), damp);
+                vst1q_f32 (d[g][i], damped);
+                head = vaddq_f32 (head, one);
+                head = vreinterpretq_f32_u32 (vbicq_u32 (vreinterpretq_u32_f32 (head), vceqq_s32 (phaseBits (head), phaseBits (whole))));
+            }
             vst1q_f32 (modPh + k, p);
             vst1q_f32 (lp + k, damped);
         }
