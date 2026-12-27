@@ -173,6 +173,33 @@ struct Reverb
     // Up to a tick of the network, in groups of four samples: what process() gives. Every line is read further back
     // than a tick, so its taps, its damping and what goes back into it are worked out a stage at a time instead of a
     // sample at a time: the same sums in the same order. Counts the silent samples in `quiet`.
+    [[gnu::noinline, gnu::optimize ("no-prefetch-loop-arrays")]] FOUNDRY_PLACE (77) void writeGroupWrapped (int base, const float (*src)[4], const float* sumBuf, const float* v, int n)
+    {
+        alignas (16) float wrap[4][16];
+        for (int i = 0; i < n; i += 4)
+        {
+            const auto d4 = vld4q_f32 (src[i]);
+            const auto sum = vld1q_f32 (sumBuf + i);
+            const auto fresh = vmulq_n_f32 (vld1q_f32 (v + i), 0.35f);
+            auto put = [&] (int j, float32x4_t from) {
+                const int k = base + j;
+                const auto back = vmulq_n_f32 (vsubq_f32 (from, sum), g[k]);
+                vst1q_f32 (wrap[j] + i, k & 1 ? vsubq_f32 (back, fresh) : vaddq_f32 (back, fresh));
+            };
+            put (0, d4.val[0]), put (1, d4.val[1]), put (2, d4.val[2]), put (3, d4.val[3]);
+        }
+        for (int j = 0; j < 4; ++j)
+        {
+            const int k = base + j;
+            for (int i = 0, at = w[k]; i < n; ++i, at = at == size[k] ? 0 : at)
+            {
+                buf[k][(size_t) at] = wrap[j][i];
+                if (at < 2)
+                    buf[k][(size_t) (size[k] + at)] = wrap[j][i];
+                ++at;
+            }
+        }
+    }
     FOUNDRY_HOT_MEMBER (40, void, block, (const float* in, float* left, float* right, int n, const float* levels = nullptr), (in, left, right, n, levels))
     {
         static_assert (lines == 8, "two groups of four lines");
@@ -233,60 +260,57 @@ struct Reverb
             const auto step = vld1q_f32 (modInc + k), length = vcvtq_f32_s32 (vld1q_s32 (len + k)), whole = vcvtq_f32_s32 (vld1q_s32 (size + k));
             auto p = vld1q_f32 (modPh + k), head = vcvtq_f32_s32 (vld1q_s32 (w + k)), damped = vld1q_f32 (lp + k);
             const float half = modDepth * 0.5f, damp = dampA;
-            for (int i = 0; i < n; ++i)
-            {
-                p = advance (p, step);
-                // sin2pi on a wrapped phase. Fold the middle half directly.
-                auto x = vbslq_f32 (vcgtq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.25f))), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
-                x = vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.75f))), vsubq_f32 (p, one), x);
-                const auto t = vmulq_n_f32 (x, 2.0f * pi);
-                const auto t2 = vmulq_f32 (t, t);
-                auto y = vmlaq_n_f32 (vdupq_n_f32 (sinC5), t2, sinC7);
-                y = vmlaq_f32 (vdupq_n_f32 (sinC3), t2, y);
-                y = vmlaq_f32 (vdupq_n_f32 (sinC1), t2, y);
-                // At Mod 0 the swing is exactly nothing; the phases still run, so Mod turned up later is as it was.
-                auto at = vsubq_f32 (head, vmlaq_n_f32 (length, vmlaq_f32 (one, t, y), half));
-                // An exact cancellation gives +0, so the sign bit says whether it is before the line's start.
-                const auto before = vreinterpretq_u32_s32 (vshrq_n_s32 (phaseBits (at), 31));
-                at = vaddq_f32 (at, vreinterpretq_f32_u32 (vandq_u32 (vreinterpretq_u32_f32 (whole), before)));
-                const auto first = vcvtq_s32_f32 (at);
-                const auto part = vsubq_f32 (at, vcvtq_f32_s32 (first));
-                const auto where = vaddq_u32 (start, vshlq_n_u32 (vreinterpretq_u32_s32 (first), 2));
-                const float *t0, *t1, *t2_, *t3;
-                asm ("vmov %0, %1, %P2" : "=r"(t0), "=r"(t1) : "w"(vget_low_u32 (where)));
-                asm ("vmov %0, %1, %P2" : "=r"(t2_), "=r"(t3) : "w"(vget_high_u32 (where)));
-                const auto taps = vtrnq_f32 (vcombine_f32 (vld1_f32 (t0), vld1_f32 (t2_)), vcombine_f32 (vld1_f32 (t1), vld1_f32 (t3)));
-                const auto read = vmlaq_f32 (taps.val[0], part, vsubq_f32 (taps.val[1], taps.val[0]));
-                damped = vmlaq_n_f32 (damped, vsubq_f32 (read, damped), damp);
-                vst1q_f32 (d[g][i], damped);
-                head = vaddq_f32 (head, one);
-                head = vreinterpretq_f32_u32 (vbicq_u32 (vreinterpretq_u32_f32 (head), vceqq_s32 (phaseBits (head), phaseBits (whole))));
-            }
+            auto tapLoop = [&] (auto mod) {
+                for (int i = 0; i < n; ++i)
+                {
+                    p = advance (p, step);
+                    float32x4_t at;
+                    if constexpr (decltype (mod)::value)
+                    {
+                        // sin2pi on a wrapped phase. Fold the middle half directly.
+                        auto x = vbslq_f32 (vcgtq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.25f))), vsubq_f32 (vdupq_n_f32 (0.5f), p), p);
+                        x = vbslq_f32 (vcgeq_s32 (phaseBits (p), phaseBits (vdupq_n_f32 (0.75f))), vsubq_f32 (p, one), x);
+                        const auto t = vmulq_n_f32 (x, 2.0f * pi);
+                        const auto t2 = vmulq_f32 (t, t);
+                        auto y = vmlaq_n_f32 (vdupq_n_f32 (sinC5), t2, sinC7);
+                        y = vmlaq_f32 (vdupq_n_f32 (sinC3), t2, y);
+                        y = vmlaq_f32 (vdupq_n_f32 (sinC1), t2, y);
+                        at = vsubq_f32 (head, vmlaq_n_f32 (length, vmlaq_f32 (one, t, y), half));
+                    }
+                    else
+                        at = vsubq_f32 (head, length);
+                    // An exact cancellation gives +0, so the sign bit says whether it is before the line's start.
+                    const auto before = vreinterpretq_u32_s32 (vshrq_n_s32 (phaseBits (at), 31));
+                    at = vaddq_f32 (at, vreinterpretq_f32_u32 (vandq_u32 (vreinterpretq_u32_f32 (whole), before)));
+                    const auto first = vcvtq_s32_f32 (at);
+                    const auto part = vsubq_f32 (at, vcvtq_f32_s32 (first));
+                    const auto where = vaddq_u32 (start, vshlq_n_u32 (vreinterpretq_u32_s32 (first), 2));
+                    const float *t0, *t1, *t2_, *t3;
+                    asm ("vmov %0, %1, %P2" : "=r"(t0), "=r"(t1) : "w"(vget_low_u32 (where)));
+                    asm ("vmov %0, %1, %P2" : "=r"(t2_), "=r"(t3) : "w"(vget_high_u32 (where)));
+                    const auto taps = vtrnq_f32 (vcombine_f32 (vld1_f32 (t0), vld1_f32 (t2_)), vcombine_f32 (vld1_f32 (t1), vld1_f32 (t3)));
+                    const auto read = vmlaq_f32 (taps.val[0], part, vsubq_f32 (taps.val[1], taps.val[0]));
+                    damped = vmlaq_n_f32 (damped, vsubq_f32 (read, damped), damp);
+                    vst1q_f32 (d[g][i], damped);
+                    head = vaddq_f32 (head, one);
+                    head = vreinterpretq_f32_u32 (vbicq_u32 (vreinterpretq_u32_f32 (head), vceqq_s32 (phaseBits (head), phaseBits (whole))));
+                }
+            };
+            if (half == 0.0f)
+                tapLoop (std::false_type {});
+            else
+                tapLoop (std::true_type {});
             vst1q_f32 (modPh + k, p);
             vst1q_f32 (lp + k, damped);
         }
-        // Where each line takes its next samples: in place, or here first when they run past its end or its guards.
-        alignas (16) float aside[lines][16];
-        float* to[lines];
-        bool direct = true;
-        for (int i = 0; i < lines; ++i)
-            direct &= (unsigned) (w[i] - 2) <= (unsigned) (size[i] - n - 2);
-        for (int i = 0; i < lines; ++i)
-            to[i] = direct ? buf[i].data() + w[i] : aside[i];
+        alignas (16) float sumBuf[16];
         alignas (16) uint16_t still[16];
         for (int i = 0; i < n; i += 4)
         {
             const auto a = vld4q_f32 (d[0][i]), b = vld4q_f32 (d[1][i]);
             auto sum = vaddq_f32 (vaddq_f32 (vaddq_f32 (vaddq_f32 (vdupq_n_f32 (0.0f), a.val[0]), a.val[1]), a.val[2]), a.val[3]);
             sum = vaddq_f32 (vaddq_f32 (vaddq_f32 (vaddq_f32 (sum, b.val[0]), b.val[1]), b.val[2]), b.val[3]);
-            sum = vmulq_n_f32 (sum, 2.0f / (float) lines);
-            const auto fresh = vmulq_n_f32 (vld1q_f32 (v + i), 0.35f);
-            auto into = [&] (int k, float32x4_t from) {
-                const auto back = vmulq_n_f32 (vsubq_f32 (from, sum), g[k]);
-                vst1q_f32 (to[k] + i, k & 1 ? vsubq_f32 (back, fresh) : vaddq_f32 (back, fresh));
-            };
-            into (0, a.val[0]), into (1, a.val[1]), into (2, a.val[2]), into (3, a.val[3]);
-            into (4, b.val[0]), into (5, b.val[1]), into (6, b.val[2]), into (7, b.val[3]);
+            vst1q_f32 (sumBuf + i, vmulq_n_f32 (sum, 2.0f / (float) lines));
             // Level mutes the return. The feedback network must still decay.
             const auto l = vmulq_n_f32 (vsubq_f32 (vaddq_f32 (vsubq_f32 (a.val[0], a.val[2]), b.val[0]), b.val[2]), 0.5f);
             const auto r = vmulq_n_f32 (vsubq_f32 (vaddq_f32 (vsubq_f32 (a.val[1], a.val[3]), b.val[1]), b.val[3]), 0.5f);
@@ -305,18 +329,42 @@ struct Reverb
             const auto nothing = vceqq_s32 (vshlq_n_s32 (phaseBits (vld1q_f32 (in + i)), 1), vdupq_n_s32 (0));
             vst1_u16 (still + i, vmovn_u32 (vandq_u32 (faint, nothing)));
         }
-        for (int i = 0; i < lines; ++i)
+        for (int group = 0; group < 2; ++group)
         {
-            if (!direct)
-                for (int j = 0, at = w[i]; j < n; ++j, at = at == size[i] ? 0 : at)
+            const int k = 4 * group;
+            const bool ok = ((unsigned) (w[k] - 2) <= (unsigned) (size[k] - n - 2))
+                && ((unsigned) (w[k + 1] - 2) <= (unsigned) (size[k + 1] - n - 2))
+                && ((unsigned) (w[k + 2] - 2) <= (unsigned) (size[k + 2] - n - 2))
+                && ((unsigned) (w[k + 3] - 2) <= (unsigned) (size[k + 3] - n - 2));
+            if (__builtin_expect (ok, 1))
+            {
+                float* const t0 = buf[k].data() + w[k];
+                float* const t1 = buf[k + 1].data() + w[k + 1];
+                float* const t2 = buf[k + 2].data() + w[k + 2];
+                float* const t3 = buf[k + 3].data() + w[k + 3];
+                const float g0 = g[k], g1 = g[k + 1], g2 = g[k + 2], g3 = g[k + 3];
+                for (int i = 0; i < n; i += 4)
                 {
-                    buf[i][(size_t) at] = aside[i][j];
-                    if (at < 2)
-                        buf[i][(size_t) (size[i] + at)] = aside[i][j]; // the guards keep up
-                    ++at;
+                    const auto d4 = vld4q_f32 (d[group][i]);
+                    const auto sum = vld1q_f32 (sumBuf + i);
+                    const auto fresh = vmulq_n_f32 (vld1q_f32 (v + i), 0.35f);
+                    const auto b0 = vmulq_n_f32 (vsubq_f32 (d4.val[0], sum), g0);
+                    const auto b1 = vmulq_n_f32 (vsubq_f32 (d4.val[1], sum), g1);
+                    const auto b2 = vmulq_n_f32 (vsubq_f32 (d4.val[2], sum), g2);
+                    const auto b3 = vmulq_n_f32 (vsubq_f32 (d4.val[3], sum), g3);
+                    vst1q_f32 (t0 + i, vaddq_f32 (b0, fresh));
+                    vst1q_f32 (t1 + i, vsubq_f32 (b1, fresh));
+                    vst1q_f32 (t2 + i, vaddq_f32 (b2, fresh));
+                    vst1q_f32 (t3 + i, vsubq_f32 (b3, fresh));
                 }
-            w[i] += n;
-            w[i] -= w[i] >= size[i] ? size[i] : 0;
+            }
+            else
+                writeGroupWrapped (k, d[group], sumBuf, v, n);
+            for (int j = 0; j < 4; ++j)
+            {
+                w[k + j] += n;
+                w[k + j] -= w[k + j] >= size[k + j] ? size[k + j] : 0;
+            }
         }
         int run = n;
         while (run > 0 && still[run - 1])
