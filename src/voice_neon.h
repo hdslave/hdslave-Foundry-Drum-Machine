@@ -757,96 +757,9 @@ FOUNDRY_HOT (21, bool, clap, (Voice& v, float* out, int n), (v, out, n))
         out[i] = v.x[0] * y + (second ? v.x[1] * v.res[1].ring() : 0.0f);
     }
 }
-FOUNDRY_HOT (22, bool, tom, (Voice& v, float* out, int n), (v, out, n))
+[[gnu::always_inline]] inline bool tomTail (Voice& v, float* out, int n, bool vco)
 {
-    const float base = v.hz * v.lfoPitch * v.invRate;
-    const bool vco = v.model == m909, second = v.x[1] > 0.0f, shape = v.x[2] > 0.0f;
     Run hiss;
-    if (vco)
-    {
-        alignas (16) float phase[tick + 4][2];
-        Run level;
-        {
-            const float both[] = { 1.0f, v.ratio };
-            const auto detune = vld1_f32 (both);
-            const float pcoef = v.pcoef, bend = v.bendMul, fall = v.ec[0];
-            auto p = vld1_f32 (v.ph);
-            float penv = v.penv, e = v.e[0];
-            for (int i = 0; i < n; ++i)
-            {
-                float fc = base;
-                if (penv > 1e-5f)
-                {
-                    penv *= pcoef;
-                    fc = base * (1.0f + bend * penv);
-                }
-                p = vmla_n_f32 (p, detune, fc);
-                p = vsub_f32 (p, vcvt_f32_u32 (vcvt_u32_f32 (p)));
-                vst1_f32 (phase[i], p);
-                level[i] = e;
-                e *= fall;
-            }
-            vst1_f32 (v.ph, p);
-            v.penv = penv, v.e[0] = e;
-        }
-        for (int i = 0; i < n; i += 4)
-        {
-            const auto p = vld2q_f32 (phase[i]);
-            auto w = sines4 (p.val[0]);
-            if (shape)
-                w = vmlaq_n_f32 (w, vsubq_f32 (vmulq_n_f32 (tanh4 (vmulq_n_f32 (w, v.x[3])), v.x[4]), w), v.x[2]);
-            const auto sum = vmlaq_n_f32 (vmulq_n_f32 (w, v.x[0]), sines4 (p.val[1]), v.x[1]);
-            vst1q_f32 (out + i, vmulq_f32 (vld1q_f32 (level + i), sum));
-        }
-    }
-    else
-    {
-        // The two rings side by side. Without a second its lane holds nothing and adds +0.
-        Resonator spare;
-        Resonator& other = second ? v.res[1] : spare;
-        Rings o (v.res[0], other);
-        const auto size = vset_lane_f32 (other.r, vdup_n_f32 (v.res[0].r), 1), mix = vset_lane_f32 (second ? v.x[1] : 0.0f, vdup_n_f32 (v.x[0]), 1);
-        const float diode = v.x[5] * 0.75f, glide = v.x[6], ratio = second ? v.ratio : 0.0f;
-        float penv = v.penv;
-        int count = v.count, i = 0;
-        for (; i < n; ++i)
-        {
-            if ((++count & 3) == 0) // the diodes follow the ring's size: retuned every fourth sample
-            {
-                const float before = penv;
-                penv *= v.pcoef;
-                const float ring = vget_lane_f32 (o.re, 0), turned = vget_lane_f32 (o.im, 0);
-                const float fc = base * (1.0f + diode * (std::fabs (ring) + std::fabs (turned)) + glide * penv), over = fc * ratio;
-                if (__builtin_expect (fc > 0.05f || over > 0.05f, 0))
-                {
-                    penv = before, --count;
-                    break;
-                }
-                // Resonator::tuneLow
-                const auto cycles = vset_lane_f32 (over, vdup_n_f32 (fc), 1), one = vdup_n_f32 (1.0f);
-                const auto w = vmul_n_f32 (cycles, 2.0f * pi), w2 = vmul_f32 (w, w), fourth = vdup_n_f32 (1.0f / 24.0f);
-                const auto c4 = vbsl_f32 (vcgt_s32 (phaseBits (cycles), phaseBits (vdup_n_f32 (0.03f))), vmls_n_f32 (fourth, w2, 1.0f / 720.0f), fourth);
-                o.c = vmul_f32 (size, vmls_f32 (one, w2, vmls_f32 (vdup_n_f32 (0.5f), w2, c4)));
-                o.s = vmul_f32 (vmul_f32 (size, w), vmls_f32 (one, vmul_n_f32 (w2, 1.0f / 6.0f), vmls_n_f32 (one, w2, 1.0f / 20.0f)));
-            }
-            auto y = o.ring();
-            if (shape)
-            {
-                const float ring = std::fabs (vget_lane_f32 (o.re, 0)) + std::fabs (vget_lane_f32 (o.im, 0)) + 1e-9f;
-                const float x = vget_lane_f32 (y, 0), at = x / ring;
-                y = vset_lane_f32 (x + v.x[2] * (tanhFast (v.x[3] * at) * v.x[4] - at) * ring, y, 0);
-            }
-            const auto both = vmul_f32 (mix, y);
-            vst1_lane_f32 (out + i, vpadd_f32 (both, both), 0);
-        }
-        v.count = count, v.penv = penv;
-        o.keep (v.res[0], other);
-        const auto turn = vtrn_f32 (o.c, o.s);
-        vst1_f32 (&v.res[0].c, turn.val[0]);
-        vst1_f32 (&other.c, turn.val[1]);
-        if (__builtin_expect (i < n, 0))
-            highTom (v, out + i, n - i, base);
-    }
     // Color. With none of it left the noise only moves on.
     if (v.e[1] == 0.0f && v.lp[0] == 0.0f && v.lp[1] == 0.0f)
     {
@@ -897,6 +810,118 @@ FOUNDRY_HOT (22, bool, tom, (Voice& v, float* out, int n), (v, out, n))
         filterHigh (v.f[3], out, out, n);
     const float body = vco ? v.e[0] : v.res[0].size() + v.res[1].size();
     return body > silent || v.e[1] > silent || std::fabs (v.lp[1]) > silent || v.e[2] > silent;
+}
+FOUNDRY_HOT (18, bool, tom909, (Voice& v, float* out, int n), (v, out, n))
+{
+    const float base = v.hz * v.lfoPitch * v.invRate;
+    const bool second = v.x[1] > 0.0f, shape = v.x[2] > 0.0f;
+    {
+        alignas (16) float phase[tick + 4][2];
+        Run level;
+        {
+            const float both[] = { 1.0f, v.ratio };
+            const auto detune = vld1_f32 (both);
+            const float pcoef = v.pcoef, bend = v.bendMul, fall = v.ec[0];
+            auto p = vld1_f32 (v.ph);
+            float penv = v.penv, e = v.e[0];
+            for (int i = 0; i < n; ++i)
+            {
+                float fc = base;
+                if (penv > 1e-5f)
+                {
+                    penv *= pcoef;
+                    fc = base * (1.0f + bend * penv);
+                }
+                p = vmla_n_f32 (p, detune, fc);
+                p = vsub_f32 (p, vcvt_f32_u32 (vcvt_u32_f32 (p)));
+                vst1_f32 (phase[i], p);
+                level[i] = e;
+                e *= fall;
+            }
+            vst1_f32 (v.ph, p);
+            v.penv = penv, v.e[0] = e;
+        }
+    if (second)
+    {
+        for (int i = 0; i < n; i += 4)
+        {
+            const auto p = vld2q_f32 (phase[i]);
+            auto w = sines4 (p.val[0]);
+            if (shape)
+                w = vmlaq_n_f32 (w, vsubq_f32 (vmulq_n_f32 (tanh4 (vmulq_n_f32 (w, v.x[3])), v.x[4]), w), v.x[2]);
+            const auto sum = vmlaq_n_f32 (vmulq_n_f32 (w, v.x[0]), sines4 (p.val[1]), v.x[1]);
+            vst1q_f32 (out + i, vmulq_f32 (vld1q_f32 (level + i), sum));
+        }
+    }
+    else
+    {
+        for (int i = 0; i < n; i += 4)
+        {
+            const auto p = vld2q_f32 (phase[i]);
+            auto w = sines4 (p.val[0]);
+            if (shape)
+                w = vmlaq_n_f32 (w, vsubq_f32 (vmulq_n_f32 (tanh4 (vmulq_n_f32 (w, v.x[3])), v.x[4]), w), v.x[2]);
+            // When Osc Mix is at -1, x[1] is +0.0f: keep sines4(p.val[1])'s sign bit without the polynomial.
+            const auto zeroSign = vreinterpretq_f32_u32 (vandq_u32 (vreinterpretq_u32_f32 (vsubq_f32 (vdupq_n_f32 (0.5f), p.val[1])), vdupq_n_u32 (0x80000000u)));
+            const auto sum = vaddq_f32 (vmulq_n_f32 (w, v.x[0]), zeroSign);
+            vst1q_f32 (out + i, vmulq_f32 (vld1q_f32 (level + i), sum));
+        }
+    }
+    }
+    return tomTail (v, out, n, true);
+}
+FOUNDRY_HOT (22, bool, tomRing, (Voice& v, float* out, int n), (v, out, n))
+{
+    const float base = v.hz * v.lfoPitch * v.invRate;
+    const bool second = v.x[1] > 0.0f, shape = v.x[2] > 0.0f;
+    {
+        // The two rings side by side. Without a second its lane holds nothing and adds +0.
+        Resonator spare;
+        Resonator& other = second ? v.res[1] : spare;
+        Rings o (v.res[0], other);
+        const auto size = vset_lane_f32 (other.r, vdup_n_f32 (v.res[0].r), 1), mix = vset_lane_f32 (second ? v.x[1] : 0.0f, vdup_n_f32 (v.x[0]), 1);
+        const float diode = v.x[5] * 0.75f, glide = v.x[6], ratio = second ? v.ratio : 0.0f;
+        float penv = v.penv;
+        int count = v.count, i = 0;
+        for (; i < n; ++i)
+        {
+            if ((++count & 3) == 0) // the diodes follow the ring's size: retuned every fourth sample
+            {
+                const float before = penv;
+                penv *= v.pcoef;
+                const float ring = vget_lane_f32 (o.re, 0), turned = vget_lane_f32 (o.im, 0);
+                const float fc = base * (1.0f + diode * (std::fabs (ring) + std::fabs (turned)) + glide * penv), over = fc * ratio;
+                if (__builtin_expect (fc > 0.05f || over > 0.05f, 0))
+                {
+                    penv = before, --count;
+                    break;
+                }
+                // Resonator::tuneLow
+                const auto cycles = vset_lane_f32 (over, vdup_n_f32 (fc), 1), one = vdup_n_f32 (1.0f);
+                const auto w = vmul_n_f32 (cycles, 2.0f * pi), w2 = vmul_f32 (w, w), fourth = vdup_n_f32 (1.0f / 24.0f);
+                const auto c4 = vbsl_f32 (vcgt_s32 (phaseBits (cycles), phaseBits (vdup_n_f32 (0.03f))), vmls_n_f32 (fourth, w2, 1.0f / 720.0f), fourth);
+                o.c = vmul_f32 (size, vmls_f32 (one, w2, vmls_f32 (vdup_n_f32 (0.5f), w2, c4)));
+                o.s = vmul_f32 (vmul_f32 (size, w), vmls_f32 (one, vmul_n_f32 (w2, 1.0f / 6.0f), vmls_n_f32 (one, w2, 1.0f / 20.0f)));
+            }
+            auto y = o.ring();
+            if (shape)
+            {
+                const float ring = std::fabs (vget_lane_f32 (o.re, 0)) + std::fabs (vget_lane_f32 (o.im, 0)) + 1e-9f;
+                const float x = vget_lane_f32 (y, 0), at = x / ring;
+                y = vset_lane_f32 (x + v.x[2] * (tanhFast (v.x[3] * at) * v.x[4] - at) * ring, y, 0);
+            }
+            const auto both = vmul_f32 (mix, y);
+            vst1_lane_f32 (out + i, vpadd_f32 (both, both), 0);
+        }
+        v.count = count, v.penv = penv;
+        o.keep (v.res[0], other);
+        const auto turn = vtrn_f32 (o.c, o.s);
+        vst1_f32 (&v.res[0].c, turn.val[0]);
+        vst1_f32 (&other.c, turn.val[1]);
+        if (__builtin_expect (i < n, 0))
+            highTom (v, out + i, n - i, base);
+    }
+    return tomTail (v, out, n, false);
 }
 
 // --- Hats and cymbals --------------------------------------------------------------------------------------------------
@@ -1553,7 +1578,7 @@ FOUNDRY_HOT (33, void, loudness, (Voice& v, float* out, int n, float fadeCoef), 
         case Type::rim: return rim (v, out, n);
         case Type::snare: return v.model == m909 ? snare909 (v, out, n) : snareRing (v, out, n);
         case Type::clap: return clap (v, out, n);
-        case Type::tom: return tom (v, out, n);
+        case Type::tom: return v.model == m909 ? tom909 (v, out, n) : tomRing (v, out, n);
         case Type::hat:
         case Type::cymbal:
         {
