@@ -66,6 +66,8 @@ struct Engine
     bool masterValid = false;
 #ifdef FOUNDRY_NEON
     bool reverbAudioMode = false, delayAudioMode = false;
+    const float* revLevelRamp = nullptr;
+    const float* dlyLevelRamp = nullptr;
 #endif
     Shared sh;
     double rate = 48000.0;
@@ -692,6 +694,22 @@ struct Engine
             if (queued[v] > 0)
                 nextDue = std::min (nextDue, queue[v][0].due);
     }
+#ifdef FOUNDRY_NEON
+    int64_t nextDueAfterNow() const
+    {
+        if (nextDue > now)
+            return nextDue;
+        int64_t next = INT64_MAX;
+        for (int v = 0; v < voiceCount; ++v)
+            for (int i = 0; i < queued[v]; ++i)
+                if (queue[v][i].due > now)
+                {
+                    next = std::min (next, queue[v][i].due);
+                    break;
+                }
+        return next;
+    }
+#endif
 
     // How hard a hit strikes its voice: the level trigger() gives it, the accent in.
     float strength (int v, const Hit& h) const
@@ -1028,8 +1046,8 @@ struct Engine
                     vst1q_f32 (key + i, index < voiceCount ? x : vaddq_f32 (vld1q_f32 (key + i), x));
                 }
         }
-        delay.process (dlyIn, mixL, mixR, revIn, n);
-        reverb.process (revIn, mixL, mixR, n);
+        delay.process (dlyIn, mixL, mixR, revIn, n, dlyLevelRamp);
+        reverb.process (revIn, mixL, mixR, n, revLevelRamp);
         master (left, right, n);
     }
     // One voice into one of them.
@@ -1327,8 +1345,8 @@ struct Engine
             dlyIn[0] = vgetq_lane_f32 (frame, 3);
         }
 #endif
-        delay.process (dlyIn, mixL, mixR, revIn, n);
-        reverb.process (revIn, mixL, mixR, n);
+        delay.process (dlyIn, mixL, mixR, revIn, n, dlyLevelRamp);
+        reverb.process (revIn, mixL, mixR, n, revLevelRamp);
 #ifdef FOUNDRY_NEON
         // With only soft clipping left, test the chain once per span.
         if (!compOn && !switchLeft && !afxMode && !afxDrive && !gainFrames && clip == 1)

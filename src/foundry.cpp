@@ -754,6 +754,15 @@ inline bool voiceEdit (const clap_event_header* e)
     return id >= voiceIdBase && id < idLimit;
 }
 
+inline uint32_t returnFaderId (const clap_event_header* e)
+{
+    if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE ||
+        e->size < sizeof (clap_event_param_value))
+        return CLAP_INVALID_ID;
+    const auto id = reinterpret_cast<const clap_event_param_value*> (e)->param_id;
+    return (id == M::revLevel || id == M::dlyLevel) ? id : CLAP_INVALID_ID;
+}
+
 // Hosts may repeat a knob at every frame. Look ahead only through exact
 // repeats of the current engine value. Leave every event in the queue for
 // handle() to publish in order, before the next effective change.
@@ -852,24 +861,93 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         while (boundary < count && repeatsValue (p, in->get (in, boundary)))
             ++boundary;
         // Voice controls are sampled only at a strike or a control tick.
-        // Keep all writes in order, but render up to that first reader or
-        // any other event (including notes, transport and master controls).
-        if (boundary < count && voiceEdit (in->get (in, boundary)) && p.engine.nextDue > p.engine.now)
+        // Return faders (Reverb/Delay Level) scale only the wet output of the
+        // block loops when those effects are awake and settled.
+        alignas (16) float revRamp[tick], dlyRamp[tick];
+        bool useRevRamp = false, useDlyRamp = false;
+        if (boundary < count)
         {
-            const int64_t remaining = std::min (tick - p.engine.now % tick, p.engine.nextDue - p.engine.now);
-            const uint32_t stop = done + std::min (frames - done, (uint32_t) remaining);
-            if (in->get (in, boundary)->time < stop)
+            const auto* first = in->get (in, boundary);
+            const uint32_t fader = p.engine.sh.neon && p.engine.masterValid ? returnFaderId (first) : CLAP_INVALID_ID;
+            if (voiceEdit (first) || fader != CLAP_INVALID_ID)
             {
-                until = stop;
-                do
-                    ++boundary;
-                while (boundary < count && in->get (in, boundary)->time < stop && voiceEdit (in->get (in, boundary)));
+                const int64_t nextHit = p.engine.nextDueAfterNow();
+                if (nextHit > p.engine.now)
+                {
+                    const int64_t remaining = std::min (tick - p.engine.now % tick, nextHit - p.engine.now);
+                    const uint32_t stop = done + std::min (frames - done, (uint32_t) remaining);
+                    const int span = (int) (stop - done);
+                    const bool revOk = p.engine.reverbAudioMode && p.engine.reverb.canBlock (span);
+                    const bool dlyOk = p.engine.delayAudioMode && p.engine.delay.canBlock (span);
+                    auto canCoalesce = [&] (const clap_event_header* e) {
+                        if (voiceEdit (e)) return true;
+                        const uint32_t id = returnFaderId (e);
+                        return (id == M::revLevel && revOk) || (id == M::dlyLevel && dlyOk);
+                    };
+                    if (first->time < stop && canCoalesce (first))
+                    {
+                        uint32_t scan = boundary;
+                        uint32_t firstFader = count;
+                        uint32_t revAt = 0, dlyAt = 0;
+                        float revVal = p.engine.reverb.level, dlyVal = p.engine.delay.level;
+                        bool blocked = false;
+                        while (scan < count)
+                        {
+                            const auto* e = in->get (in, scan);
+                            if (e->time >= stop) break;
+                            if (!canCoalesce (e)) { blocked = true; break; }
+                            const uint32_t id = returnFaderId (e);
+                            if (id == M::revLevel || id == M::dlyLevel)
+                            {
+                                if (firstFader == count) firstFader = scan;
+                                const uint32_t rel = e->time - done;
+                                const int idx = paramIndex (id);
+                                const float val = clampParam (table().rows[idx], (float) reinterpret_cast<const clap_event_param_value*> (e)->value);
+                                if (id == M::revLevel)
+                                {
+                                    for (uint32_t k = revAt; k < rel; ++k) revRamp[k] = revVal;
+                                    revAt = rel, revVal = val, useRevRamp = true;
+                                }
+                                else
+                                {
+                                    for (uint32_t k = dlyAt; k < rel; ++k) dlyRamp[k] = dlyVal;
+                                    dlyAt = rel, dlyVal = val, useDlyRamp = true;
+                                }
+                            }
+                            ++scan;
+                        }
+                        if (blocked && (useRevRamp || useDlyRamp))
+                        {
+                            // An interrupting event before `stop` could leave a non-multiple-of-4
+                            // span that exits the vector path, so drop fader coalescing here.
+                            scan = firstFader;
+                            useRevRamp = useDlyRamp = false;
+                        }
+                        if (scan > boundary)
+                        {
+                            if (useRevRamp)
+                                for (int k = (int) revAt; k < span; ++k) revRamp[k] = revVal;
+                            if (useDlyRamp)
+                                for (int k = (int) dlyAt; k < span; ++k) dlyRamp[k] = dlyVal;
+                            boundary = scan;
+                            if (!blocked)
+                                until = stop;
+                        }
+                    }
+                }
             }
         }
 #endif
         if (boundary < count)
             until = std::min<uint32_t> (until, std::max<uint32_t> (in->get (in, boundary)->time, done + 1));
+#ifdef FOUNDRY_NEON
+        p.engine.revLevelRamp = useRevRamp ? revRamp : nullptr;
+        p.engine.dlyLevelRamp = useDlyRamp ? dlyRamp : nullptr;
+#endif
         p.engine.render (left + done, right ? right + done : nullptr, until - done, keyL ? keyL + done : nullptr, keyR ? keyR + done : nullptr);
+#ifdef FOUNDRY_NEON
+        p.engine.revLevelRamp = p.engine.dlyLevelRamp = nullptr;
+#endif
         done = until;
     }
     for (; next < count; ++next) // events stamped past the block (a host's mistake): applied at its end
