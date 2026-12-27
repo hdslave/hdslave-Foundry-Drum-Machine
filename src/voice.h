@@ -177,7 +177,9 @@ struct Voice
 #ifdef FOUNDRY_NEON
     // Pack these flags beside the filter mode only on ARMv7. Keeping
     // the wider layout on AArch64 avoids extra work in the voice loop.
-    bool bendOn = false, fading = false, mixOnly = false;
+    enum ControlMode : uint8_t { ctrlFull = 0, ctrlMixOnly = 1, ctrlFilterOnly = 2, ctrlTuneLfo = 3 };
+    bool bendOn = false, fading = false;
+    uint8_t controlMode = ctrlFull;
 #endif
     float attackPos = 1.0f, attackInc = 0.0f;
     int64_t gateLeft = -1;
@@ -225,6 +227,7 @@ struct Voice
     // envelope state and the oscillator increments still update every hit.
     float decayKnob = -1.0f, decayBase = 0.0f;
     float filterDecay = -1.0f;
+    float driveKnob = -1.0f;
     float lastDecay = -1.0f, lastKitDecay = -1.0f, lastSemis = 0.0f;
 #endif
 
@@ -270,7 +273,11 @@ struct Voice
     }
 
     // --- The LFO and the knobs that move between hits: at every tick while sounding, and at each hit --------------
+#ifdef FOUNDRY_NEON
+    [[gnu::noinline]] FOUNDRY_PLACE (41) float lfoValue (const Shared& sh) const
+#else
     float lfoValue (const Shared& sh) const
+#endif
     {
         const float depth = p[V::lfoDepth];
         if (depth == 0.0f || p[V::lfoTarget] == 0.0f)
@@ -332,7 +339,128 @@ struct Voice
     }
 
     // The tick: the LFO, the filter, the bend and drive amounts, the mix gains.
+#ifdef FOUNDRY_NEON
+    [[gnu::noinline]] FOUNDRY_PLACE (41) void controlFilter (const Shared& sh, int target)
+    {
+        lfo = target == lfoCutoff && p[V::lfoDepth] != 0.0f ? lfoValue (sh) : 0.0f;
+        updateFilter (sh, target);
+    }
+    [[gnu::noinline]] FOUNDRY_PLACE (41) void controlTuneLfo (const Shared& sh)
+    {
+        lfo = lfoValue (sh);
+        const float pitchMul = exp2Fast (lfo, sh.neon);
+        if (pitchMul != lfoPitch)
+        {
+            lfoPitch = pitchMul;
+            retune (sh.neon);
+        }
+    }
+    [[gnu::noinline, gnu::cold]] FOUNDRY_PLACE (41) void controlScalar (const Shared& sh, bool fresh, int target)
+    {
+        controlMode = ctrlFull;
+        steadyControl = false;
+        lfo = lfoValue (sh);
+        const float pitchMul = target == lfoTune ? exp2Fast (lfo, sh.neon) : 1.0f;
+        if (pitchMul != lfoPitch)
+        {
+            lfoPitch = pitchMul;
+            retune (sh.neon);
+        }
+        // Bend: its type (a place between four characters) and depth.
+        bendDepth = clampf (p[V::bend] + (target == lfoBend ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
+        if (bendOn && bendDepth == 0.0f)
+        {
+            bendHeld = bendCount = 0.0f;
+            dc.clear();
+        }
+        bendOn = bendDepth > 0.0f;
+        if (bendOn)
+        {
+            bendPos = clampf (p[V::bendType], 0.0f, 1.0f) * 3.0f;
+            bendQuant = exp2Fast (12.0f - 10.0f * bendDepth, sh.neon);
+            bendHold = 1.0f + 31.0f * bendDepth;
+        }
+        const float drive = clampf (p[V::drive] + (target == lfoDrive ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
+        driveKnob = -1.0f;
+        driveGain = driveScale (drive, 7.0f);
+        driveNorm = driveGain > 0.0f ? 1.0f / tanhFast (driveGain) : 1.0f;
+        if (filterMode && p[V::filter] == 0.0f)
+            flt.clear();
+        filterMode = (uint8_t) p[V::filter];
+        bendMix = p[V::bendMix];
+        inverse = p[V::phase] > 0.5f;
+        ownMute = p[V::muteDecay] > 0.0f;
+        if (ownMute && (p[V::muteDecay] != muteKnob || sh.rate != muteRate))
+            muteKnob = p[V::muteDecay], muteRate = sh.rate, muteCoef = decayCoef (chokeMs (muteKnob) * 0.001f, sh.rate);
+        if (filterMode != 0)
+            updateFilter (sh, target);
+        updateMix (sh, fresh, target);
+    }
+    [[gnu::noinline]] FOUNDRY_PLACE (41) void controlFull (const Shared& sh, bool fresh, int target)
+    {
+        const bool noLfo = target == lfoOff || p[V::lfoDepth] == 0.0f;
+        lfo = noLfo ? 0.0f : lfoValue (sh);
+        const float pitchMul = target == lfoTune ? exp2Fast (lfo, sh.neon) : 1.0f;
+        if (pitchMul != lfoPitch)
+        {
+            lfoPitch = pitchMul;
+            retune (sh.neon);
+        }
+        // Bend: its type (a place between four characters) and depth.
+        bendDepth = clampf (p[V::bend] + (target == lfoBend ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
+        if (bendOn && bendDepth == 0.0f)
+        {
+            bendHeld = bendCount = 0.0f;
+            dc.clear();
+        }
+        bendOn = bendDepth > 0.0f;
+        if (bendOn)
+        {
+            bendPos = clampf (p[V::bendType], 0.0f, 1.0f) * 3.0f;
+            bendQuant = exp2Fast (12.0f - 10.0f * bendDepth, sh.neon);
+            bendHold = 1.0f + 31.0f * bendDepth;
+        }
+        const float drive = clampf (p[V::drive] + (target == lfoDrive ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
+        if (drive != driveKnob)
+        {
+            driveKnob = drive;
+            driveGain = driveScale (drive, 7.0f);
+            driveNorm = driveGain > 0.0f ? 1.0f / tanhFast (driveGain) : 1.0f;
+        }
+        if (filterMode && p[V::filter] == 0.0f)
+            flt.clear();
+        filterMode = (uint8_t) p[V::filter];
+        bendMix = p[V::bendMix];
+        inverse = p[V::phase] > 0.5f;
+        ownMute = p[V::muteDecay] > 0.0f;
+        if (ownMute && (p[V::muteDecay] != muteKnob || sh.rate != muteRate))
+            muteKnob = p[V::muteDecay], muteRate = sh.rate, muteCoef = decayCoef (chokeMs (muteKnob) * 0.001f, sh.rate);
+        if (filterMode != 0)
+            updateFilter (sh, target);
+        updateMix (sh, fresh, target);
+        // A voice edit invalidates this. Until then, a settled gain
+        // ramp with no modulation can also be reused on a retrigger.
+        // Ducking changes only the four mix gains. A knob edit invalidates
+        // both flags even when its new value is zero.
+        const bool fixed = !filterMode && noLfo;
+        const bool settled = fresh || !std::memcmp (g0, g1, sizeof g0);
+        const bool noDuck = p[V::duck] == 0.0f;
+        if (fixed && !noDuck)
+            controlMode = ctrlMixOnly;
+        else if ((noLfo || target == lfoCutoff) && noDuck && filterMode && settled)
+            controlMode = ctrlFilterOnly;
+        else if (target == lfoTune && !noLfo && !filterMode && noDuck && settled)
+            controlMode = ctrlTuneLfo;
+        else
+            controlMode = ctrlFull;
+        steadyControl = fixed && noDuck && settled;
+    }
+#endif
+#ifdef FOUNDRY_NEON
+    [[gnu::noinline]] FOUNDRY_PLACE (41) void control (const Shared& sh, bool fresh)
+#else
     FOUNDRY_PLACE (41) void control (const Shared& sh, bool fresh)
+#endif
     {
 #ifndef FOUNDRY_NEON
         // A settled voice may still have a moving filter envelope or cutoff
@@ -349,22 +477,34 @@ struct Voice
 #endif
         const int target = lfoTarget();
 #ifdef FOUNDRY_NEON
-        if (sh.neon && mixOnly)
+        if (__builtin_expect (sh.neon, 1))
         {
-            updateMix (sh, fresh, target);
+            if (__builtin_expect (controlMode == ctrlMixOnly, 1))
+            {
+                updateMix (sh, fresh, target);
+                return;
+            }
+            if (controlMode == ctrlFilterOnly)
+            {
+                controlFilter (sh, target);
+                return;
+            }
+            if (controlMode == ctrlTuneLfo)
+            {
+                controlTuneLfo (sh);
+                return;
+            }
+            controlFull (sh, fresh, target);
             return;
         }
-#endif
+        controlScalar (sh, fresh, target);
+#else
         lfo = lfoValue (sh);
         const float pitchMul = target == lfoTune ? exp2Fast (lfo, sh.neon) : 1.0f;
         if (pitchMul != lfoPitch)
         {
             lfoPitch = pitchMul;
-#ifdef FOUNDRY_NEON
-            retune (sh.neon);
-#else
             retune();
-#endif
         }
         // Bend: its type (a place between four characters) and depth.
         bendDepth = clampf (p[V::bend] + (target == lfoBend ? 0.5f * lfo : 0.0f), 0.0f, 1.0f);
@@ -394,15 +534,6 @@ struct Voice
         if (filterMode != 0)
             updateFilter (sh, target);
         updateMix (sh, fresh, target);
-#ifdef FOUNDRY_NEON
-        // A voice edit invalidates this. Until then, a settled gain
-        // ramp with no modulation can also be reused on a retrigger.
-        // Ducking changes only the four mix gains. A knob edit invalidates
-        // both flags even when its new value is zero.
-        const bool fixed = sh.neon && !filterMode && (target == lfoOff || p[V::lfoDepth] == 0.0f);
-        mixOnly = fixed && p[V::duck] != 0.0f;
-        steadyControl = fixed && p[V::duck] == 0.0f && (fresh || !std::memcmp (g0, g1, sizeof g0));
-#else
         steadyControl = p[V::duck] == 0.0f && (target == lfoOff || target == lfoCutoff || p[V::lfoDepth] == 0.0f)
             && (fresh || !std::memcmp (g0, g1, sizeof g0));
 #endif
@@ -468,13 +599,21 @@ struct Voice
         if (!sh.neon && preparedLevel)
             levelDb = 1e9f;
         preparedLevel = false;
-        if (!sh.neon || (!steadyControl && !mixOnly))
+        if (!sh.neon || (!steadyControl && controlMode != ctrlMixOnly && controlMode != ctrlFilterOnly))
 #endif
         {
+#ifdef FOUNDRY_NEON
+            const int target = lfoTarget();
+            lfo = target == lfoOff || p[V::lfoDepth] == 0.0f ? 0.0f : lfoValue (sh);
+            lfoPitch = target == lfoTune ? exp2Fast (lfo, sh.neon) : 1.0f;
+            if (target == lfoDecay)
+                decayMul = exp2Fast (1.5f * lfo, sh.neon);
+#else
             lfo = lfoValue (sh);
             lfoPitch = lfoTarget() == lfoTune ? exp2Fast (lfo, sh.neon) : 1.0f;
             if (lfoTarget() == lfoDecay)
                 decayMul = exp2Fast (1.5f * lfo, sh.neon);
+#endif
         }
         const float semis = p[V::tune] + sh.kitTune + transpose;
 #ifdef FOUNDRY_NEON
@@ -790,10 +929,14 @@ struct Voice
             return;
         }
         if (!sameShape)
-        {
             res[0].r = decayCoef (decay, sh.rate);
+#ifdef FOUNDRY_NEON
+        if (!sameCircuit)
             pcoef = std::exp (-sh.invRate / (0.001f + 0.0086f * time));
-        }
+#else
+        if (!sameShape)
+            pcoef = std::exp (-sh.invRate / (0.001f + 0.0086f * time));
+#endif
         // Move energy from the body into the attack or the second network.
         res[0].strike ((0.7f * (1.0f - 0.4f * punch)) * amp);
         if (model == m808)
@@ -802,7 +945,11 @@ struct Voice
             bendMul = 7.14f * attack;
             x[3] = 1.5f * depth;
             e[3] = 1.43f * attack * (1.0f + punch);
+#ifdef FOUNDRY_NEON
+            if (!sameCircuit)
+#else
             if (!sameShape)
+#endif
                 ec[3] = std::exp (-sh.invRate / (0.003f * x[6]));
             x[4] = 0.2f * (1.0f + skew);
         }
@@ -812,7 +959,11 @@ struct Voice
             x[3] = 0.5f * depth;
             e[3] = 0.0f, ec[3] = 0.0f;
             x[4] = 0.05f * (1.0f + skew);
+#ifdef FOUNDRY_NEON
+            if (!sameCircuit)
+#else
             if (!sameShape)
+#endif
                 res[1].r = decayCoef ((0.015f + 0.06f * time) * x[6], sh.rate);
             FOUNDRY_TUNE (res[1], sh.neon, hz * lfoPitch * 2.15f * invRate);
             res[1].strike (amp * attack * (1.2f * (1.0f + punch)));
@@ -886,6 +1037,37 @@ struct Voice
         // four times; at 50 % as they are. The third is the 909 style's.
         auto tuneOf = [this] (int k) { return exp2Fast (2.0f * (slot (5 + k) - 0.5f)); };
         auto ringOf = [this] (int k) { return exp2Fast (4.0f * (slot (8 + k) - 0.5f)); };
+#ifdef FOUNDRY_NEON
+        const bool vca = model == m808;
+        if (!sameCircuit)
+        {
+            x[3] = tuneOf (0), x[4] = tuneOf (2);
+            ratio = ratios[model] * tuneOf (1);
+            x[0] = 0.6f + 0.6f * body;
+            x[1] = 1.2f * exp2Fast (0.8f * tone, sh.neon);
+            x[2] = slot (3);
+            ec[1] = decayCoef (vca ? 0.012f : 0.008f, sh.rate);
+            ec[2] = decayCoef (0.0012f, sh.rate);
+            f[0].setHz (vca ? 3000.0f : 1000.0f, vca ? 1.4f : 0.7f, sh.rate);
+            f[1].setHz (250.0f * exp2Fast (1.5f * tone, sh.neon), 1.2f, sh.rate);
+            if (vca)
+            {
+                res[0].r = decayCoef (0.15f * (1.0f + 1.5f * body) * ringOf (0), sh.rate);
+                res[1].r = decayCoef (0.15f * 0.35f * ringOf (1), sh.rate);
+            }
+        }
+        if (!sameShape)
+        {
+            if (!vca)
+            {
+                res[0].r = decayCoef (decay * (1.0f + 1.5f * body) * ringOf (0), sh.rate);
+                res[1].r = decayCoef (decay * ringOf (1), sh.rate);
+            }
+            if (model == m909)
+                res[2].r = decayCoef (decay * 0.6f * ringOf (2), sh.rate);
+            ec[0] = vca ? decayCoef (decay, sh.rate) : 1.0f;
+        }
+#else
         if (!sameShape)
         {
             x[3] = tuneOf (0), x[4] = tuneOf (2);
@@ -905,6 +1087,7 @@ struct Voice
             f[0].setHz (model == m808 ? 3000.0f : 1000.0f, model == m808 ? 1.4f : 0.7f, sh.rate);
             f[1].setHz (250.0f * exp2Fast (1.5f * tone, sh.neon), 1.2f, sh.rate);
         }
+#endif
         const float c = hz * lfoPitch * invRate;
         FOUNDRY_TUNE (res[0], sh.neon, c * x[3]);
         FOUNDRY_TUNE (res[1], sh.neon, c * ratio);
@@ -1249,12 +1432,22 @@ struct Voice
             x[5] = (model == m808 ? 0.4f : 1.5f) * pe;             // how far the ring's size raises the pitch
             penv = 1.0f;
             x[6] = 0.3f;
+#ifdef FOUNDRY_NEON
+            if (!sameCircuit)
+                pcoef = std::exp (-4.0f * sh.invRate / (0.001f + 0.007f * pd));
+            if (!sameShape)
+            {
+                res[0].r = decayCoef (decay, sh.rate);
+                res[1].r = decayCoef (decay * 0.8f, sh.rate);
+            }
+#else
             if (!sameShape)
             {
                 pcoef = std::exp (-4.0f * sh.invRate / (0.001f + 0.007f * pd));
                 res[0].r = decayCoef (decay, sh.rate);
                 res[1].r = decayCoef (decay * 0.8f, sh.rate);
             }
+#endif
             res[0].strike (amp);
             if (x[1] > 0.0f)
                 res[1].strike (amp);
@@ -1921,6 +2114,20 @@ struct Voice
     // noise on the strike, Tone tilts it.
     void hitClave (float decay, const Shared& sh)
     {
+#ifdef FOUNDRY_NEON
+        if (!sameCircuit)
+        {
+            ec[1] = decayCoef (0.0015f, sh.rate);
+            lpa[0] = onePoleCoef (1500.0f, sh.rate);
+            x[0] = slot (1);
+        }
+        if (!sameShape)
+        {
+            res[0].r = decayCoef (decay, sh.rate);
+            if (model == m909)
+                res[1].r = decayCoef (decay * 0.7f, sh.rate);
+        }
+#else
         if (!sameShape)
         {
             res[0].r = decayCoef (decay, sh.rate);
@@ -1930,6 +2137,7 @@ struct Voice
             lpa[0] = onePoleCoef (1500.0f, sh.rate);
             x[0] = slot (1);
         }
+#endif
         FOUNDRY_TUNE (res[0], sh.neon, hz * lfoPitch * invRate);
         res[0].strike (amp);
         if (model == m909)

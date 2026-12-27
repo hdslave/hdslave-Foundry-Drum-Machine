@@ -327,7 +327,11 @@ struct Reverb
 
     // Adds the reverb of `in` (n samples) to left and right. Asleep, it wakes on the first sample sent; it falls
     // asleep on the sample its tail has been silent long enough.
+#ifdef FOUNDRY_NEON
     FOUNDRY_PLACE (39) void process (const float* in, float* left, float* right, int n, const float* levels = nullptr)
+#else
+    FOUNDRY_PLACE (39) void process (const float* in, float* left, float* right, int n)
+#endif
     {
         int s = 0;
         if (asleep)
@@ -666,7 +670,11 @@ struct Delay
     }
 #endif
     // Adds the echoes of `in` to left and right, and Delay > Reverb's share of them to `rev`.
+#ifdef FOUNDRY_NEON
     FOUNDRY_PLACE (42) void process (const float* in, float* left, float* right, float* rev, int n, const float* levels = nullptr)
+#else
+    FOUNDRY_PLACE (42) void process (const float* in, float* left, float* right, float* rev, int n)
+#endif
     {
         int s = 0;
         if (asleep)

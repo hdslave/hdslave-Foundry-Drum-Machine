@@ -291,6 +291,16 @@ struct Engine
     }
 
     // --- Parameters -----------------------------------------------------------------------------------------------
+#ifdef FOUNDRY_NEON
+    static constexpr uint64_t controlParamMask =
+        (1ull << V::level) | (1ull << V::pan) | (1ull << V::reverb) | (1ull << V::delay) | (1ull << V::duck)
+        | (((1ull << (V::fltEnv - V::bendType + 1)) - 1ull) << V::bendType)
+        | (((1ull << (V::muteDecay - V::lfoTarget + 1)) - 1ull) << V::lfoTarget);
+    static bool controlParam (const Voice& voice, uint32_t off)
+    {
+        return ((controlParamMask >> off) & 1ull) != 0 || (voice.type == Type::maraca && off == V::slot0 + 1);
+    }
+#endif
     void set (uint32_t id, float value)
     {
         if (id < M::count)
@@ -333,10 +343,16 @@ struct Engine
                 if ((unsigned) target < voiceCount && (unsigned) target != v)
                     layers[target] |= 1u << v;
             }
-            voices[v].mixOnly = false;
-#endif
+            if (controlParam (voices[v], off))
+            {
+                voices[v].controlMode = Voice::ctrlFull;
+                voices[v].steadyControl = false;
+            }
+            voices[v].p[off] = value;
+#else
             voices[v].steadyControl = false;
             voices[v].p[off] = value;
+#endif
 #ifdef FOUNDRY_SP16
             if (activeMask & tailMask)
                 updateTailParam (v, off, value);
@@ -752,9 +768,14 @@ struct Engine
             if ((unsigned) tail.index != drum)
                 continue;
             tail.p[offset] = value;
-            tail.steadyControl = false;
 #ifdef FOUNDRY_NEON
-            tail.mixOnly = false;
+            if (controlParam (tail, offset))
+            {
+                tail.steadyControl = false;
+                tail.controlMode = Voice::ctrlFull;
+            }
+#else
+            tail.steadyControl = false;
 #endif
         }
     }
