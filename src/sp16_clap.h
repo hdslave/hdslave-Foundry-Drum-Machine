@@ -249,7 +249,8 @@ void stepFile (Plugin& p, int by)
     const char* const name = wavefile::nameOf (file);
     std::snprintf (folder, sizeof folder, "%.*s", (int) (name - file), file); // up to its last slash, or nothing
     wavefile::Listing list;
-    if (!p.files.full (place, folder) || !list.read (place) || list.step (name, by) < 0)
+    const int firstIdx = p.files.full (place, folder) && list.read (place) ? list.step (name, by) : -1;
+    if (firstIdx < 0)
     {
         p.editor.notice = "No files in its folder";
         ++p.files.version;
@@ -257,7 +258,9 @@ void stepFile (Plugin& p, int by)
     }
     for (int tries = 1; tries <= 16; ++tries)
     {
-        const char* next = list.name (list.step (name, tries * by));
+        const int idx = tries == 1 ? firstIdx : list.step (name, tries * by);
+        if (tries > 1 && idx == firstIdx) return;
+        const char* next = list.name (idx);
         const int n = std::snprintf (path, sizeof path, "%s%s", folder, next);
         if (std::strcmp (next, name) == 0 || n < 0 || (size_t) n >= sizeof path) return;
         if (loadFile (p, path)) return;
@@ -275,7 +278,8 @@ void chooseRow (Plugin& p)
 void leaveList (Plugin& p)
 {
     if (p.files.open) p.files.close();
-    p.editor.notice = nullptr;
+    if (p.editor.notice)
+        p.editor.notice = nullptr, ++p.files.version;
     p.editor.full = true;
 }
 int waveTarget (const Plugin& p, int x, int y)
@@ -286,7 +290,9 @@ int waveTarget (const Plugin& p, int x, int y)
     if (!f.open)
     {
         if (x < E::modelX || y < E::padTop || y >= E::controlsY) return E::nothing;
-        return E::waveKeys.slot (x) + 2 * std::min (1, (y - E::padTop) / (E::waveKeyH + E::gap));
+        const int key = E::waveKeys.slot (x) + 2 * std::min (1, (y - E::padTop) / (E::waveKeyH + E::gap));
+        if (key != E::Load && f.slots[p.editor.voice()].status == sp16::WaveFiles::none) return E::nothing;
+        return key;
     }
     if (y < E::padTop) return x >= E::listCancel ? E::Cancel : x >= E::listBack ? E::Back : E::nothing;
     const int row = f.top + (y - E::padTop) / E::listRow;
@@ -400,7 +406,8 @@ bool turn (const void* raw, int32_t delta)
     if (!delta) return false;
     auto& p = instance (raw);
     finishEdit (p);
-    p.editor.notice = nullptr;
+    if (p.editor.notice)
+        p.editor.notice = nullptr, ++p.files.version;
     if (p.files.open)
     {
         p.files.moveBar (p.files.bar + delta);
@@ -418,7 +425,8 @@ bool pushSelector (const void* raw)
         preview (p);
         return true;
     }
-    p.editor.notice = nullptr;
+    if (p.editor.notice)
+        p.editor.notice = nullptr, ++p.files.version;
     chooseRow (p);
     if (!p.files.open) p.editor.full = true;
     return true;
@@ -438,7 +446,7 @@ bool touch (const void* raw, int32_t phase, int32_t sx, int32_t sy)
         finishEdit (p);
         ed.originX = x; ed.originY = y; ed.direction = 0;
         if (ed.notice)
-            ed.notice = nullptr, ++p.files.version;
+            ed.notice = nullptr, ++p.files.version, p.askPaint();
         // Keep the touched slot for the entire stroke, even after leaving its bounds.
         auto grab = [&] (int slot) {
             if (!p.edits.begin (p.values, ed.page().ids()[slot])) return false;

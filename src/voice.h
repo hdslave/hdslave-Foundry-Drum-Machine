@@ -661,6 +661,9 @@ struct Voice
         {
             if (needsDrain())
             {
+#ifdef FOUNDRY_SP16
+                file.stop();
+#endif
                 draining = true;
                 return;
             }

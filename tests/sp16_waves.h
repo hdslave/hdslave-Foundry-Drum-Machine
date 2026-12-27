@@ -605,8 +605,8 @@ void waveThreads (const clap_plugin_factory* f)
     for (int i = 0; i < 300 || audio.blocks < 2000; ++i)
     {
         CHECK (loaded (h, states[i%3]));
-        if (i%2) h.tap (718, 157);     // NEXT
-        if (i%5 == 0) h.tap (718, 105); // CLEAR
+        if (i%2) { h.screen->touch (h.p, 0, 718, 157); h.screen->touch (h.p, 2, 718, 157); } // NEXT
+        if (i%5 == 0) { h.screen->touch (h.p, 0, 718, 105); h.screen->touch (h.p, 2, 718, 105); } // CLEAR
         if (i%4 == 0) h.p->on_main_thread (h.p);
         if (i%7 == 0) saved (h);
     }
@@ -743,6 +743,28 @@ void wavePage (const clap_plugin_factory* f, Stick& stick, const std::string& di
     h.p->start_processing (p);
     h.dump (dir+"/wave-missing.ppm");
     CHECK (fileOf (h, wd) == "Samples/Pack/Hit 03.wav");
+    // On an empty drum, disabled CLEAR / PREV / NEXT ignore touches instead of lighting up.
+    h.tap (245, 248);
+    CHECK (fileOf (h, padVoice[3]).empty());
+    CHECK (!touch (0, 718, 105) && !touch (0, 600, 157) && !touch (0, 718, 157));
+    // Tapping the waveform card clears a notice and asks the host to redraw even when returning false.
+    stick.folder ("Samples/SingleBad");
+    stick.file ("Samples/SingleBad/bad.wav", Bytes { 'n', 'o' });
+    Host miss (f, false);
+    CHECK (loaded (miss, stateOf (plain (1), { { wd, "Samples/SingleBad/gone.wav" } })));
+    miss.start();
+    miss.screen->on_open (miss.p, 780, 285);
+    openWaves (miss);
+    miss.tap (718, 157); // NEXT: skips bad.wav once (not 16x) and leaves notice
+    const auto withNotice = pixels (miss);
+    const int paintsBefore = paints.load();
+    CHECK (!miss.screen->touch (miss.p, 0, 400, 120));
+    CHECK (paints.load() > paintsBefore);
+    auto cleared = withNotice;
+    sixteen_screen_surface_t surf { sizeof surf, 2, cleared.data(), 780, 285, 780, 0, 10000 };
+    sixteen_screen_rect_t rects[16] {};
+    CHECK (miss.screen->render (miss.p, &surf, false, rects, 16) >= 1 && cleared != withNotice);
+    miss.screen->on_close (miss.p);
     ui->on_close (p);
 }
 

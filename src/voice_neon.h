@@ -1606,6 +1606,9 @@ FOUNDRY_PLACE (34) inline void render (Voice& v, float* out, int n, const Shared
     {
         if (v.needsDrain())
         {
+#ifdef FOUNDRY_SP16
+            v.file.stop();
+#endif
             v.draining = true;
             return;
         }

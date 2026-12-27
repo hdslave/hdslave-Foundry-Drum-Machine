@@ -135,7 +135,7 @@ struct Canvas : Paper
             }
         char text[wavefile::pathSize];
         std::snprintf (text, sizeof text, "%s", name);
-        if (!folder) text[std::strlen (text) - 4] = 0;
+        if (!folder && wavefile::isWav (text)) text[std::strlen (text) - 4] = 0;
         fileName (type::AxisNo, x + 42, cy, w - 74, text, colour);
         if (folder)
             for (int i = 0; i < 6; ++i)
