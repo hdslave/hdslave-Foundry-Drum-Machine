@@ -1067,8 +1067,13 @@ struct Engine
                     vst1q_f32 (key + i, index < voiceCount ? x : vaddq_f32 (vld1q_f32 (key + i), x));
                 }
         }
+#ifdef FOUNDRY_NEON
         delay.process (dlyIn, mixL, mixR, revIn, n, dlyLevelRamp);
         reverb.process (revIn, mixL, mixR, n, revLevelRamp);
+#else
+        delay.process (dlyIn, mixL, mixR, revIn, n);
+        reverb.process (revIn, mixL, mixR, n);
+#endif
         master (left, right, n);
     }
     // One voice into one of them.
@@ -1366,8 +1371,13 @@ struct Engine
             dlyIn[0] = vgetq_lane_f32 (frame, 3);
         }
 #endif
+#ifdef FOUNDRY_NEON
         delay.process (dlyIn, mixL, mixR, revIn, n, dlyLevelRamp);
         reverb.process (revIn, mixL, mixR, n, revLevelRamp);
+#else
+        delay.process (dlyIn, mixL, mixR, revIn, n);
+        reverb.process (revIn, mixL, mixR, n);
+#endif
 #ifdef FOUNDRY_NEON
         // With only soft clipping left, test the chain once per span.
         if (!compOn && !switchLeft && !afxMode && !afxDrive && !gainFrames && clip == 1)
