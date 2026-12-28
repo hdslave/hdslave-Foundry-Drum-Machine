@@ -1331,6 +1331,20 @@ struct Engine
                     return;
                 mixBus (to, buf, n, ramp + phase, a, b);
 #else
+#ifdef FOUNDRY_MPC
+                // The common full control period starts at phase zero. Give
+                // the compiler a fixed span for the four stereo/send buses.
+                if (n == tick)
+                {
+                    if (a != b)
+                        for (int i = 0; i < tick; ++i)
+                            to[i] += buf[i] * (a + (b - a) * ramp[i]);
+                    else if (a != 0.0f)
+                        for (int i = 0; i < tick; ++i)
+                            to[i] += buf[i] * a;
+                    return;
+                }
+#endif
                 if (a == b)
                 {
                     if (a != 0.0f)

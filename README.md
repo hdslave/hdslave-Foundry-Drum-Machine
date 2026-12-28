@@ -481,7 +481,7 @@ and all 48 individual voice/model renders keep their previous hashes in this pas
 
 ## Cost on MPC Sample
 
-For MPC 0.8.0, Callgrind counted 583,941 in `worst`, 101,474 in `typical` and 1,674 in `stopped` per 128-frame block. These instruction counts cover one second at 48 kHz (`tools/bench.sh 1`). A longer run can include a different mix of notes and rests. Timing on hardware remains unmeasured.
+For MPC 0.8.0, Callgrind counted 578,053 in `worst`, 101,102 in `typical` and 1,674 in `stopped` per 128-frame block. The mixer handles a complete 16-sample control period in one fixed-length loop per bus. Events still split a period at the exact sample. These instruction counts cover one second at 48 kHz (`tools/bench.sh 1`). A longer run can include a different mix of notes and rests. Timing on hardware remains unmeasured.
 
 Instructions a 128-frame block takes, from `tools/bench.sh` (callgrind, its default 4-second runs; the
 beat's per-block average depends on the run's length, so the duration is part of the figure):
