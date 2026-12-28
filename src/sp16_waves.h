@@ -1,5 +1,5 @@
-// The drums' own files as the SP-16 page and the state see them. The host's main thread alone uses this. The engine's
-// side of a file is in engine.h, and sp16_clap.h passes it across.
+// The drums' own files as the pages and the state see them. The host's main thread alone uses this. The engine's
+// side of a file is in engine.h, and wave_lifecycle.h passes it across.
 #pragma once
 
 #include "engine.h"
@@ -35,9 +35,34 @@ struct WaveFiles
         return r == Result::ok ? ready : r == Result::missing ? missing : r == Result::noRoom ? noRoom : unreadable;
     }
     static const char* root() { return folder; }
+#ifdef FOUNDRY_MPC
+    static void setRoot (const char* pluginPath)
+    {
+        // hdslaveOS may open a private copy of the library. Its plug-in
+        // home still points to the card beside Samples.
+        wavefile::sharedFolder (pluginPath, folder);
+        constexpr char suffix[] = "/Plugin Data";
+        const char* home = std::getenv ("HOME");
+        const size_t n = home ? std::strlen (home) : 0;
+        if (n >= sizeof suffix && n < sizeof folder && !std::strcmp (home + n - sizeof suffix + 1, suffix))
+        {
+            std::memcpy (folder, home, n - sizeof suffix + 1);
+            folder[n - sizeof suffix + 1] = 0;
+        }
+    }
+    static bool full (char (&out)[2 * wavefile::pathSize], const char* path)
+    {
+        if (std::strncmp (path, "Samples", 7) || (path[7] && path[7] != '/')
+            || !wavefile::relativePath (path, std::strlen (path))) return false;
+        if (const char* samples = std::getenv ("MELODEE_SAMPLES"); samples && *samples)
+            return wavefile::join (out, samples, path + (path[7] ? 8 : 7));
+        return wavefile::join (out, folder, path);
+    }
+#else
     static void setRoot (const char* pluginPath) { wavefile::sharedFolder (pluginPath, folder); }
     static bool full (char (&out)[2 * wavefile::pathSize], const char* path) { return wavefile::join (out, *path == '/' ? "" : folder, path); }
 
+#endif
     size_t held (int except) const
     {
         size_t sum = 0;
@@ -78,9 +103,9 @@ struct WaveFiles
         struct stat info;
         return full (place, path) && ::stat (place, &info) == 0 && S_ISDIR (info.st_mode);
     }
-    void moveBar (int to)
+    void moveBar (int to, int first = 0)
     {
-        bar = std::clamp (to, 0, std::max (0, list.count - 1));
+        bar = std::clamp (to, first, std::max (0, list.count - 1));
         scroll (std::clamp (top, bar - rows + 1, bar));
         ++version;
     }
@@ -146,7 +171,7 @@ struct WaveFiles
     // The path of the bar's row. False: there is none, or it is too long to keep.
     bool chosen (char (&path)[wavefile::pathSize]) const
     {
-        if (bar >= list.count) return false;
+        if (bar < 0 || bar >= list.count) return false;
         const int n = std::snprintf (path, sizeof path, "%s%s%s", where, *where ? "/" : "", list.name (bar));
         return n > 0 && (size_t) n < sizeof path;
     }

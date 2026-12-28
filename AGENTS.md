@@ -49,11 +49,11 @@ Read `../AGENTS.md`, then `../Workflow/plugins.md` and `../Workflow/host-facts.m
   - The pad layout comes from `padVoice[]` in `src/params.h`.
   - Tests address voices with `padKey(v)`.
 - **Parameter ids.** The kit's are 0-63. Voice v's are at 64 + 64v + offset; slots past 8 are at `V::slot8`. Every voice block is a multiple of three and starts with its Level.
-- **The drums' own files** (SP-16 edition only, `V::waveMix` on). The other editions must build to the same bytes with and without them.
+- **The drums' own files** (MPC and SP-16, `FOUNDRY_WAVES`). Keep desktop independent. On MPC keep the original parameter rows in place, append new controls after Humanize, and keep Overlap off for existing projects.
   - `src/wave_file.h` reads and lists files on the host's main thread and never writes to the stick. `src/wave.h` plays one inside a `Voice`. The engine takes a file over in `takeWaves()` and hands the old one back through `retired`; the audio thread never opens, allocates or frees.
-  - **LOAD** asks the host for its own sample menu (`org.sixteen.sample-menu/1`). The page's list is for hosts without one.
+  - On MPC, push the wheel on a Wave bank to browse Samples. On SP-16, **LOAD** asks the host for its own sample menu (`org.sixteen.sample-menu/1`). The page's list is for hosts without one.
   - The state names files by their path below the shared folder, or by a whole path when they are kept elsewhere, in a `WAVE` section after the parameter pairs that is written only when a drum has a file. A missing file loads, keeps its path and leaves the synth drum playing.
-  - A drum with no file costs nothing and renders the same bits as before. `tests/sp16_waves.h` and `tests/wave_file.cpp` cover all of this.
+  - A drum with no file renders the same bits as before. Test MPC file selection and restore in `tests/host.cpp`. `tests/sp16_waves.h` and `tests/wave_file.cpp` cover all of this.
 - **The SP-16's vector loops.** `src/voice_neon.h`, `Engine::chunkFast` and what it calls, `Reverb::block`, `Delay::echoes` and `WaveVoice::resample` give, to the bit, what the plain loops give.
   - They run for four samples or more while the audio thread rounds to nearest and flushes subnormals (`Shared::neon`). The plain loops play shorter runs, other rounding modes and the other editions.
   - A change to the sound goes into both. `make sp16-test` holds 64 random patches to the 0.8.0-sp16.1 build's sound (`tests/sp16_patches.h`).

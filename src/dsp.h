@@ -252,7 +252,18 @@ struct Svf
     // One sample: v1 the band pass, v2 the low pass; high = x - k band - low.
     void run (float x, float& low, float& band)
     {
-        const float v3 = x - ic2;
+        integrate (x - ic2, low, band);
+    }
+    float lpProduct (float sample, float gain)
+    {
+        // The MPC's DAC filter consumes the product before rounding it.
+        // Keep this fused even when the compiler stops inlining its call.
+        float low, band;
+        integrate (std::fma (sample, gain, -ic2), low, band);
+        return low;
+    }
+    [[gnu::always_inline]] void integrate (float v3, float& low, float& band)
+    {
         const float v1 = a1 * ic1 + a2 * v3;
         const float v2 = ic2 + a2 * ic1 + a3 * v3;
         ic1 = 2.0f * v1 - ic1;

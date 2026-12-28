@@ -12,8 +12,19 @@
 #include <cstring>
 #include <strings.h>
 
+#if !defined(FOUNDRY_SP16) && !defined(FOUNDRY_DESKTOP)
+#define FOUNDRY_MPC 1
+#endif
+#if defined(FOUNDRY_MPC) || defined(FOUNDRY_SP16)
+#define FOUNDRY_WAVES 1
+#endif
+
 #ifndef FOUNDRY_VERSION
+#ifdef FOUNDRY_MPC
+#define FOUNDRY_VERSION "0.8.0"
+#else
 #define FOUNDRY_VERSION "0.7.3"
+#endif
 #endif
 
 namespace foundry
@@ -176,6 +187,9 @@ enum : uint32_t
     scSource, scRelease, comp, compAttack, compRelease, compMix,
     afxFilter, afxReso, afxDrive, clip, keyMap, keysVoice, step, velCurve, humanize,
     compKey, // what the bus compressor's detector hears
+#ifdef FOUNDRY_MPC
+    overlap, // new kit id, off in existing MPC projects
+#endif
     count
 };
 }
@@ -189,7 +203,7 @@ enum : uint32_t
     reverb, delay, duck, prob, flam, subStep, cycle, nudge, link, lfoTarget, lfoWave, lfoRate, lfoDepth,
     phase, bendMix, muteDecay, // 0.5.0: the TR-1000's PHASE, its reformer's amount, the 808 open hat's MUTE DCY
     slot8,                     // slots 8-10 (the 11-slot types')
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     waveMix = slot8 + 3, waveLevel, waveTune, waveDecay, waveStart, waveReverse, // 0.8.0: the drum's own file
     count
 #else
@@ -232,7 +246,7 @@ inline const char* const stepChoices[] = { "1/8", "1/8T", "1/16", "1/16T", "1/32
 constexpr double stepBeats[] = { 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125 };
 // Comp Key: the mix, or the side-chain source voice alone (the kick by default) keying the bus compressor.
 inline const char* const compKeyChoices[] = { "Mix", "SC Source" };
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
 inline const char* const reverseChoices[] = { "Forward", "Reverse" };
 #endif
 inline const char* const velCurveChoices[] = { "Soft", "Linear", "Hard" };
@@ -260,7 +274,7 @@ inline float afxLowPassHz (float k) { return 20000.0f * std::pow (0.005f, -k); }
 inline float afxHighPassHz (float k) { return 20.0f * std::pow (400.0f, k); }   // k in [0, 1]
 constexpr float silentDb = -60.0f; // a level at its bottom is off
 inline float dbGain (float db) { return db <= silentDb ? 0.0f : std::pow (10.0f, db * 0.05f); }
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
 constexpr float waveMaxDb = 12.0f;
 // Wave Decay under 100 %: the time the file takes to fall 60 dB. At 100 % it plays as recorded.
 inline float waveDecaySeconds (float k) { return 0.02f * std::pow (500.0f, k); }
@@ -279,8 +293,8 @@ struct Param
     const char* const* choices; // Kind::choice: max - min + 1 names
 };
 
-// How many rows: the kit's and each voice's (its shared controls, six more for the file on SP-16, and its type's slots).
-#ifdef FOUNDRY_SP16
+// How many rows: the kit's and each voice's (its shared controls, six more on editions with files, and its type's slots).
+#ifdef FOUNDRY_WAVES
 constexpr uint32_t sharedVoiceControls = 40;
 #else
 constexpr uint32_t sharedVoiceControls = 34;
@@ -342,6 +356,19 @@ inline ParamTable buildTable()
     t.add (M::accentVel, nullptr, "Accent Vel", kit, 1.0f, 127.0f, 100.0f, Kind::integer, Unit::plainInt);
     t.cont (M::chokeTime, nullptr, "Choke Time", kit, 0.0f, 1.0f, 0.45f, Unit::chokeMs);
 
+#ifdef FOUNDRY_WAVES
+    auto addWave = [&t] (int v) {
+        const char* pre = voiceSpecs[v].tag;
+        const char* mod = voiceSpecs[v].name;
+        auto id = [v] (uint32_t off) { return voiceId (v, off); };
+        t.cont (id (V::waveMix), pre, "Wave Mix", mod, 0.0f, 1.0f, 0.0f, Unit::percent);
+        t.cont (id (V::waveLevel), pre, "Wave Level", mod, silentDb, waveMaxDb, 0.0f, Unit::db);
+        t.cont (id (V::waveTune), pre, "Wave Tune", mod, -24.0f, 24.0f, 0.0f, Unit::semitones);
+        t.cont (id (V::waveDecay), pre, "Wave Decay", mod, 0.0f, 1.0f, 1.0f, Unit::percent);
+        t.cont (id (V::waveStart), pre, "Wave Start", mod, 0.0f, 1.0f, 0.0f, Unit::percent);
+        FOUNDRY_CHOICE (t, id (V::waveReverse), pre, "Wave Reverse", mod, reverseChoices, 0.0f);
+    };
+#endif
     for (int pad = 0; pad < voiceCount; ++pad) // listed in pad order
     {
         const int v = padVoice[pad];
@@ -387,12 +414,7 @@ inline ParamTable buildTable()
         FOUNDRY_CHOICE (t, id (V::lfoRate), pre, "LFO Rate", mod, lfoRateChoices, 3.0f);
         t.cont (id (V::lfoDepth), pre, "LFO Depth", mod, -1.0f, 1.0f, 0.0f, Unit::bipolar);
 #ifdef FOUNDRY_SP16
-        t.cont (id (V::waveMix), pre, "Wave Mix", mod, 0.0f, 1.0f, 0.0f, Unit::percent);
-        t.cont (id (V::waveLevel), pre, "Wave Level", mod, silentDb, waveMaxDb, 0.0f, Unit::db);
-        t.cont (id (V::waveTune), pre, "Wave Tune", mod, -24.0f, 24.0f, 0.0f, Unit::semitones);
-        t.cont (id (V::waveDecay), pre, "Wave Decay", mod, 0.0f, 1.0f, 1.0f, Unit::percent);
-        t.cont (id (V::waveStart), pre, "Wave Start", mod, 0.0f, 1.0f, 0.0f, Unit::percent);
-        FOUNDRY_CHOICE (t, id (V::waveReverse), pre, "Wave Reverse", mod, reverseChoices, 0.0f);
+        addWave (v);
 #endif
     }
 
@@ -425,6 +447,12 @@ inline ParamTable buildTable()
     FOUNDRY_CHOICE (t, M::step, nullptr, "Step", kit, stepChoices, 2.0f);
     FOUNDRY_CHOICE (t, M::velCurve, nullptr, "Vel Curve", kit, velCurveChoices, 1.0f);
     t.cont (M::humanize, nullptr, "Humanize", kit, 0.0f, 1.0f, 0.0f, Unit::percent);
+#ifdef FOUNDRY_MPC
+    // Preserve the published parameter indices as well as the saved ids.
+    static const char* const overlaps[] = { "Off", "On" };
+    FOUNDRY_CHOICE (t, M::overlap, nullptr, "Overlap", kit, overlaps, 0.0f);
+    for (int v : padVoice) addWave (v);
+#endif
     return t;
 }
 #undef FOUNDRY_CHOICE

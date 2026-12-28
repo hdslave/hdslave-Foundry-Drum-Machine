@@ -7,6 +7,7 @@
 // WAV files into the output folder.
 //   host Foundry.clap OUT_FOLDER
 #include "wav.h"
+#include <sys/stat.h>
 #include "../src/fx.h"
 #include "../src/params.h"
 #include "../src/melodee_screen.h"
@@ -461,6 +462,111 @@ void testPadLights()
     padHost = false;
 }
 
+// Use the MPC bindings and callback boundary, including a load before the first audio block.
+void testWavePage (const std::string& folder)
+{
+    const std::string samples = folder + "/kit-test";
+    ::mkdir (samples.c_str(), 0755);
+    setenv ("MELODEE_SAMPLES", samples.c_str(), 1);
+    const std::string file = samples + "/strike.wav";
+    std::vector<float> pulse (4096);
+    for (int i = 100; i < 400; ++i) pulse[i] = i & 8 ? 0.5f : -0.5f;
+    CHECK (writeWav (file.c_str(), pulse, pulse, 48000));
+
+    auto save = [] (Instance& x) {
+        std::vector<uint8_t> bytes;
+        clap_ostream stream { &bytes, [] (const clap_ostream* s, const void* d, uint64_t n) -> int64_t {
+            auto& b = *static_cast<std::vector<uint8_t>*> (s->ctx);
+            b.insert (b.end(), (const uint8_t*) d, (const uint8_t*) d + n);
+            return n;
+        } };
+        CHECK (x.state->save (x.plugin, &stream));
+        return bytes;
+    };
+    auto load = [] (Instance& x, const std::vector<uint8_t>& b) {
+        struct Reader { const uint8_t* data; size_t left; } reader { b.data(), b.size() };
+        clap_istream stream { &reader, [] (const clap_istream* s, void* d, uint64_t n) -> int64_t {
+            auto& r = *static_cast<Reader*> (s->ctx);
+            n = std::min<uint64_t> (n, r.left);
+            std::memcpy (d, r.data, n);
+            r.data += n;
+            r.left -= n;
+            return n;
+        } };
+        return x.state->load (x.plugin, &stream);
+    };
+    auto play = [] (Instance& x, bool twice = false) {
+        std::vector<float> l, r;
+        std::vector<Note> hits { { 0, 36, 1.0 } };
+        if (twice) hits.push_back ({ 512, 36, 1.0 });
+        x.play (6000, hits, l, r);
+        return l;
+    };
+    Instance a;
+    const auto legacy = save (a);
+    CHECK (legacy.size() == 12 + 8*(a.ids.size() - 97));
+    const auto* ui = static_cast<const melodee_screen_t*> (a.plugin->get_extension (a.plugin, MELODEE_SCREEN_CLAP));
+    auto input = [&] (uint32_t kind, int value, bool shift = false) {
+        melodee_screen_input_t e { kind, value, shift };
+        CHECK (ui->input (a.plugin, &e));
+    };
+    std::array<clap_id, 3> ids;
+    input (MELODEE_SCREEN_STEP, -2);
+    ui->controls (a.plugin, ids.data());
+    CHECK (ids[0] == a.id ("BD Wave Mix") && ids[2] == a.id ("BD Wave Tune"));
+    const int before = callbacks;
+    input (MELODEE_SCREEN_PUSH, 0);
+    CHECK (callbacks > before);
+    a.plugin->on_main_thread (a.plugin);
+    ui->controls (a.plugin, ids.data());
+    CHECK (std::all_of (ids.begin(), ids.end(), [] (clap_id id) { return id == CLAP_INVALID_ID; }));
+    std::vector<uint32_t> pixels (320*218);
+    melodee_screen_frame_t frame {};
+    frame.width = frame.stride = 320;
+    frame.height = 218;
+    frame.pixels = pixels.data();
+    CHECK (ui->draw (a.plugin, &frame));
+    input (MELODEE_SCREEN_PUSH, 0);
+    CHECK (a.value ("BD Wave Mix") == 0.0);
+    a.plugin->on_main_thread (a.plugin);
+    CHECK (a.value ("BD Wave Mix") == 1.0);
+    const auto saved = save (a);
+    const auto wave = play (a);
+    CHECK (peakOf (wave) > 0.1f);
+    Instance b;
+    CHECK (load (b, saved) && save (b) == saved);
+    CHECK (wave == play (b));
+    Instance reversed;
+    CHECK (load (reversed, saved));
+    reversed.setup ({{ "BD Wave Reverse", 1.0 }});
+    const auto flipped = play (reversed);
+    CHECK (peakOf (flipped) > 0.1f && wave != flipped);
+    auto broken = saved;
+    broken.pop_back();
+    CHECK (!load (a, broken) && save (a) == saved);
+    input (MELODEE_SCREEN_PUSH, 1);
+    a.plugin->on_main_thread (a.plugin);
+    input (MELODEE_SCREEN_WHEEL, -1); // Clear WAV above the first file
+    CHECK (ui->draw (a.plugin, &frame));
+    input (MELODEE_SCREEN_WHEEL, 1);  // scrolling away leaves the kit untouched
+    CHECK (save (a) == saved);
+    input (MELODEE_SCREEN_WHEEL, -10000);
+    input (MELODEE_SCREEN_PUSH, 1);
+    a.plugin->on_main_thread (a.plugin);
+    CHECK (save (a).size() < saved.size());
+    ui->controls (a.plugin, ids.data());
+    CHECK (ids[0] == a.id ("BD Wave Mix"));
+    CHECK (load (a, legacy) && save (a) == legacy);
+    CHECK (std::remove (file.c_str()) == 0);
+    Instance missing, original;
+    CHECK (load (missing, saved) && save (missing) == saved);
+    CHECK (play (missing) == play (original));
+    Instance layered, single;
+    layered.setup ({{ "Overlap", 1.0 }});
+    CHECK (play (layered, true) != play (single, true));
+    unsetenv ("MELODEE_SAMPLES");
+}
+
 void testScreen()
 {
     Instance i;
@@ -629,7 +735,7 @@ void testParameters()
         i.params->get_info (i.plugin, k, &info);
         const std::string name = info.name;
         if (name.size() > 6 && name.compare (name.size() - 6, 6, " Level") == 0 && name.find ("Reverb") == std::string::npos
-            && name.find ("Delay") == std::string::npos)
+            && name.find ("Delay") == std::string::npos && name.find ("Wave") == std::string::npos)
         {
             CHECK_MSG (k % 3 == 0, "%s at %u", info.name, k);
             ++rowAt;
@@ -2304,6 +2410,7 @@ int main (int argc, char** argv)
     testParameters();
     testPadLights();
     testScreen();
+    testWavePage (argv[2]);
     testState();
     testPresets();
     testVoices();
