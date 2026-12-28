@@ -45,7 +45,7 @@ const clap_plugin_entry* entry = nullptr;
 const clap_plugin_factory* factory = nullptr;
 
 int rescans = 0, presetsLoaded = 0, presetErrors = 0, paints = 0, processRequests = 0;
-int padCalls = 0, callbacks = 0;
+int padCalls = 0, callbacks = 0, edits = 0;
 bool padHost = false; // the host lights pads (an older one does not)
 bool padsLeft = false; // told to use its own lights
 int tailChanges = 0, tailChangesOutside = 0; // told of a new tail; and told outside the audio thread's process call
@@ -56,6 +56,8 @@ const void* hostExtension (const clap_host*, const char* id)
     static const clap_host_log log { [] (const clap_host*, clap_log_severity s, const char* m) { std::printf ("  [plug-in log %d] %s\n", (int) s, m); } };
     static const clap_host_params params { [] (const clap_host*, clap_param_rescan_flags f) { rescans += (f & CLAP_PARAM_RESCAN_VALUES) != 0; },
                                            [] (const clap_host*, clap_id, clap_param_clear_flags) {}, [] (const clap_host*) {} };
+    static const clap_host_state state { [] (const clap_host*) { ++edits; } };
+    if (std::strcmp (id, CLAP_EXT_STATE) == 0) return &state;
     static const clap_host_preset_load presetLoad {
         [] (const clap_host*, uint32_t, const char*, const char*, int32_t, const char*) { ++presetErrors; },
         [] (const clap_host*, uint32_t, const char*, const char*) { ++presetsLoaded; },
@@ -511,7 +513,24 @@ void testWavePage (const std::string& folder)
         CHECK (ui->input (a.plugin, &e));
     };
     std::array<clap_id, 3> ids;
-    input (MELODEE_SCREEN_STEP, -2);
+    auto tick = [&] { a.plugin->on_main_thread (a.plugin); };
+    auto push = [&] { input (MELODEE_SCREEN_PUSH, 1); tick(); };
+    auto step = [&] (int n) { input (MELODEE_SCREEN_STEP, n); tick(); };
+    auto firstKnob = [&] { ui->controls (a.plugin, ids.data()); return ids[0]; };
+    auto hasPath = [&] (const std::string& path) {
+        const auto bytes = save (a);
+        return std::search (bytes.begin(), bytes.end(), path.begin(), path.end()) != bytes.end();
+    };
+    const int start = edits;
+    step (-1);
+    CHECK (firstKnob() == a.id ("BD Wave Decay"));
+    input (MELODEE_SCREEN_WHEEL, 3);
+    CHECK (firstKnob() == a.id ("CH Wave Decay"));
+    input (MELODEE_SCREEN_WHEEL, -3);
+    input (MELODEE_SCREEN_PUSH, 1);
+    step (-1); // cancel before the directory callback
+    CHECK (firstKnob() == a.id ("BD Wave Decay"));
+    step (-1);
     ui->controls (a.plugin, ids.data());
     CHECK (ids[0] == a.id ("BD Wave Mix") && ids[2] == a.id ("BD Wave Tune"));
     const int before = callbacks;
@@ -526,10 +545,24 @@ void testWavePage (const std::string& folder)
     frame.height = 218;
     frame.pixels = pixels.data();
     CHECK (ui->draw (a.plugin, &frame));
-    input (MELODEE_SCREEN_PUSH, 0);
+    const int wake = processRequests;
+    step (1); // preview, not a kit edit
+    std::vector<float> l, r;
+    a.play (5000, {}, l, r);
+    CHECK (processRequests > wake && peakOf (l) > 0.01 && peakOf (l) <= 0.25 && l == r);
+    CHECK (peakOf (a.keyL) == 0.0 && peakOf (a.keyR) == 0.0);
+    CHECK (save (a) == legacy && edits == start && firstKnob() == CLAP_INVALID_ID);
+    step (1);
+    step (-1); // back before processing the next preview
+    a.play (512, {}, l, r);
+    CHECK (peakOf (l) == 0.0 && firstKnob() == a.id ("BD Wave Mix"));
+    push();
+    input (MELODEE_SCREEN_STEP, 1);
+    input (MELODEE_SCREEN_PUSH, 0); // load outranks a queued preview
     CHECK (a.value ("BD Wave Mix") == 0.0);
     a.plugin->on_main_thread (a.plugin);
     CHECK (a.value ("BD Wave Mix") == 1.0);
+    CHECK (edits == start + 1 && hasPath ("Samples/strike.wav"));
     const auto saved = save (a);
     const auto wave = play (a);
     CHECK (peakOf (wave) > 0.1f);
@@ -544,6 +577,23 @@ void testWavePage (const std::string& folder)
     auto broken = saved;
     broken.pop_back();
     CHECK (!load (a, broken) && save (a) == saved);
+    uint32_t count = 0;
+    std::memcpy (&count, saved.data() + 8, sizeof count);
+    for (size_t i = 1; i < 4; ++i)
+    {
+        broken.assign (saved.begin(), saved.begin() + 12 + count*8 + i);
+        CHECK (!load (a, broken) && save (a) == saved);
+    }
+    // A failed replacement or a cancelled clear must leave the same file, mix and save state.
+    const auto bad = samples + "/wrong.wav";
+    std::ofstream (bad) << "invalid";
+    push();
+    input (MELODEE_SCREEN_WHEEL, 1);
+    step (1);
+    push();
+    CHECK (firstKnob() == CLAP_INVALID_ID && save (a) == saved && edits == start + 1);
+    step (-1);
+    CHECK (std::remove (bad.c_str()) == 0);
     input (MELODEE_SCREEN_PUSH, 1);
     a.plugin->on_main_thread (a.plugin);
     input (MELODEE_SCREEN_WHEEL, -1); // Clear WAV above the first file
@@ -553,10 +603,90 @@ void testWavePage (const std::string& folder)
     input (MELODEE_SCREEN_WHEEL, -10000);
     input (MELODEE_SCREEN_PUSH, 1);
     a.plugin->on_main_thread (a.plugin);
-    CHECK (save (a).size() < saved.size());
+    CHECK (save (a) == saved && edits == start + 1); // awaiting confirmation
+    input (MELODEE_SCREEN_WHEEL, 1);
+    input (MELODEE_SCREEN_WHEEL, -1);
+    push();
+    CHECK (save (a) == saved);
+    push();
+    CHECK (edits == start + 2 && save (a).size() < saved.size());
     ui->controls (a.plugin, ids.data());
     CHECK (ids[0] == a.id ("BD Wave Mix"));
     CHECK (load (a, legacy) && save (a) == legacy);
+    // Spin the encoder before the callback, then fill the next drum from the same folder.
+    const auto sub = samples + "/Drums";
+    ::mkdir (sub.c_str(), 0755);
+    for (int i = 0; i < 7; ++i)
+        CHECK (writeWav ((sub + "/" + std::to_string (i) + ".WAV").c_str(), pulse, pulse, 48000));
+    step (1);
+    push();
+    input (MELODEE_SCREEN_PUSH, 1);
+    input (MELODEE_SCREEN_WHEEL, 1, true);
+    tick();
+    push();
+    CHECK (hasPath ("Samples/Drums/5.WAV") && firstKnob() == a.id ("BD Wave Mix"));
+    input (MELODEE_SCREEN_WHEEL, 1);
+    CHECK (firstKnob() == a.id ("SD Wave Mix"));
+    input (MELODEE_SCREEN_PUSH, 1);
+    input (MELODEE_SCREEN_WHEEL, 1);
+    tick();
+    push();
+    CHECK (hasPath ("Samples/Drums/5.WAV") && hasPath ("Samples/Drums/6.WAV"));
+    a.setup ({{ "SD Wave Mix", 0.25 }});
+    push();
+    input (MELODEE_SCREEN_WHEEL, -2);
+    step (1);
+    a.play (150, {}, l, r);
+    CHECK (peakOf (l) > 0.01);
+    push();
+    CHECK (hasPath ("Samples/Drums/4.WAV") && !hasPath ("Samples/Drums/6.WAV"));
+    CHECK (a.value ("SD Wave Mix") == 0.25 && edits == start + 5);
+    const auto kit = save (a);
+    push();
+    step (1);
+    input (MELODEE_SCREEN_PUSH, 1);
+    CHECK (load (a, legacy));
+    tick();
+    a.play (500, {}, l, r);
+    CHECK (peakOf (l, 128) == 0 && save (a) == legacy && edits == start + 5); // only the short fade may remain
+    CHECK (load (a, kit) && save (a) == kit);
+    for (int i = 0; i < 7; ++i)
+        CHECK (std::remove ((sub + "/" + std::to_string (i) + ".WAV").c_str()) == 0);
+    push(); // empty folder: no destructive default selection
+    push();
+    CHECK (save (a) == kit);
+    input (MELODEE_SCREEN_WHEEL, -1);
+    push();
+    push();
+    CHECK (hasPath ("Samples/Drums/5.WAV") && !hasPath ("Samples/Drums/4.WAV"));
+    CHECK (std::remove (sub.c_str()) == 0);
+    // A file longer than the preview. Repeated Plus restarts, it never writes to the kit.
+    std::vector<float> tone (3 * 48000, 0.25f);
+    const auto longFile = samples + "/long.wav";
+    CHECK (writeWav (longFile.c_str(), tone, tone, 48000));
+    CHECK (load (a, legacy));
+    const int mark = edits;
+    push();
+    for (int i = 0; i < 8; ++i)
+    {
+        step (1);
+        a.play (64, {}, l, r);
+        CHECK (peakOf (l) > 0.01 && peakOf (l) < 0.25);
+    }
+    a.play (100000, {}, l, r);
+    CHECK (peakOf (l, 94000, 95000) > 0.01 && peakOf (l, 96128) == 0);
+    step (1);
+    a.plugin->reset (a.plugin);
+    a.play (1024, {}, l, r);
+    CHECK (peakOf (l) == 0);
+    step (1);
+    CHECK (std::remove (longFile.c_str()) == 0);
+    push(); // it disappeared after preview
+    CHECK (firstKnob() == CLAP_INVALID_ID && edits == mark && save (a) == legacy);
+    input (MELODEE_SCREEN_WHEEL, 1);
+    a.play (1024, {}, l, r);
+    CHECK (peakOf (l) == 0);
+    step (-1);
     CHECK (std::remove (file.c_str()) == 0);
     Instance missing, original;
     CHECK (load (missing, saved) && save (missing) == saved);

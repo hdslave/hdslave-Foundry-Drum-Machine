@@ -147,8 +147,9 @@ struct Listing
     Block<Entry> entries;
     uint32_t used = 0, room = 0;
     int count = 0;
+    bool limited = false;
 
-    void clear() { names.reset(); entries.reset(); used = room = 0; count = 0; }
+    void clear() { names.reset(); entries.reset(); used = room = 0; count = 0; limited = false; }
     const char* name (int i) const { return names.get() + entries[i].name; }
     bool folder (int i) const { return entries[i].folder; }
     bool add (const char* text, bool isFolder)
@@ -190,9 +191,10 @@ struct Listing
                 isFolder = S_ISDIR (info.st_mode);
                 if (!isFolder && !S_ISREG (info.st_mode)) continue;
             }
-            if ((isFolder || isWav (text)) && !add (text, isFolder)) break;
+            if ((isFolder || isWav (text)) && !add (text, isFolder)) { limited = true; break; }
         }
         ::closedir (dir);
+        if (count < 2) return true;
         const char* base = names.get();
         std::sort (entries.get(), entries.get() + count, [base] (const Entry& a, const Entry& b) {
             if (a.folder != b.folder) return a.folder;

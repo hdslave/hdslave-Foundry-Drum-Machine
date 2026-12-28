@@ -1,6 +1,6 @@
 # hdslave Foundry
 
-**MPC 0.8.0** adds one WAV per drum and a kit-wide Overlap switch. Select a drum, press Minus twice and push the wheel to browse. The [MPC guide](docs/control-guides/mpc/README.md) covers layering, reversing and clearing files. The original knob banks stay in place. Kits without these changes retain their original sound and state format. Hardware testing is pending.
+**MPC 0.8.1** lets you preview a WAV before assigning it to a drum. Select the drum on PANEL, press **Minus** once from the first bank and push the wheel. Press **Plus** on a file to preview it, then **push** to load. The [MPC guide](docs/control-guides/mpc/README.md#layer-a-wav-on-a-drum) covers blending, replacing and clearing files. The kit-wide Overlap switch and original control order from 0.8.0 are unchanged. Hardware testing is pending.
 
 **Current release 0.7.2** with SP-16 build 0.7.2-sp16.4. The next SP-16 build, 0.8.0-sp16.4, lets each drum play a WAV file of your own and cuts the work of automating a kit. The released SP-16 build lets repeated hits on a drum ring together with Choke off. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
 
@@ -128,9 +128,10 @@ A kick pushes the chrome face forward, a snare offsets its blue outline, and the
 The four lanes below show the last two seconds of strikes by velocity, including linked voices, flams and sub-steps.
 One lane follows the selected pad and the others follow recent voices.
 
-Turn the wheel to select a pad. Push it to audition that voice, including when the transport is stopped.
-K1–K3 start on its Level, Tune and Decay. Minus and Plus cycle through the rest of its controls and then the
-kit controls. From the first bank, Minus wraps to the last kit bank. The next pad opens on its first bank.
+Turn the wheel to select a pad. Push to audition that drum, even when stopped. K1–K3 start on Level,
+Tune and Decay. Minus and Plus cycle through the voice and kit controls and two Wave banks. On either
+Wave bank, push to browse the drum’s WAV files. Turn to another drum to keep the same Wave controls.
+From any other bank, changing pads returns to Level, Tune and Decay.
 Hold Shift for the control guide. Host automation and pad hits leave the edit focus on the pad you selected.
 
 ## The models
@@ -481,7 +482,7 @@ and all 48 individual voice/model renders keep their previous hashes in this pas
 
 ## Cost on MPC Sample
 
-For MPC 0.8.0, Callgrind counted 578,053 in `worst`, 101,102 in `typical` and 1,674 in `stopped` per 128-frame block. The mixer handles a complete 16-sample control period in one fixed-length loop per bus. Events still split a period at the exact sample. These instruction counts cover one second at 48 kHz (`tools/bench.sh 1`). A longer run can include a different mix of notes and rests. Timing on hardware remains unmeasured.
+For MPC 0.8.1, Callgrind counted 581,632 in `worst`, 102,209 in `typical` and 1,682 in `stopped` per 128-frame block. These workloads run without an active file preview. The mixer handles a complete 16-sample control period in one fixed-length loop per bus. Events still split a period at the exact sample. These instruction counts cover one second at 48 kHz (`tools/bench.sh 1`). A longer run can include a different mix of notes and rests. Timing on hardware remains unmeasured.
 
 Instructions a 128-frame block takes, from `tools/bench.sh` (callgrind, its default 4-second runs; the
 beat's per-block average depends on the run's length, so the duration is part of the figure):
