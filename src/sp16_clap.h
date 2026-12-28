@@ -169,17 +169,26 @@ const char* putFile (Plugin& p, int v, const char* path)
                     : status == WaveFiles::noRoom ? "No room, a kit holds 8 MB" : nullptr;
     if (why) return why;
     auto& slot = f.slots[v];
-    const bool first = slot.status == WaveFiles::none;
+    // The first WAV replaces the drum sound. Reserve the complete Mix gesture
+    // before publishing it so a full edit queue leaves the first load retryable.
+    const auto mix = voiceId (v, V::waveMix);
+    const bool raiseMix = slot.status == WaveFiles::none && p.values[paramIndex (mix)].load (std::memory_order_relaxed) == 0.0f;
+    if (raiseMix)
+    {
+        finishEdit (p); // a finger may be on another control
+        if (!p.edits.begin (p.values, mix))
+        {
+            wavefile::release (info.wave);
+            return "Edits pending, try again";
+        }
+    }
     if (path != slot.path) std::snprintf (slot.path, sizeof slot.path, "%s", path);
     slot.status = status;
     slot.info = info;
     publishWave (p, v, info.wave);
-    // The first file replaces the drum's own sound, so it is heard. From then on Mix is the player's.
-    const auto mix = voiceId (v, V::waveMix);
-    if (first && p.values[paramIndex (mix)].load (std::memory_order_relaxed) == 0.0f)
+    if (raiseMix)
     {
-        finishEdit (p); // a finger may be on another control
-        if (p.edits.begin (p.values, mix)) editValue (p, 0, 1.0f, true);
+        editValue (p, 0, 1.0f, true);
         finishEdit (p);
     }
     filesChanged (p);

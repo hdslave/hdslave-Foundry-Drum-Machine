@@ -12,6 +12,17 @@
 
 namespace foundry
 {
+#ifdef FOUNDRY_NEON
+// Skip a full silent tick on either send. Ignore sign bits only.
+inline bool silentSend (const float* in)
+{
+    auto bits = [&] (int k) { return vreinterpretq_u32_f32 (vld1q_f32 (in + k)); };
+    const auto all = vorrq_u32 (vorrq_u32 (bits (0), bits (4)), vorrq_u32 (bits (8), bits (12)));
+    const auto pair = vorr_u32 (vget_low_u32 (all), vget_high_u32 (all));
+    return ((vget_lane_u32 (pair, 0) | vget_lane_u32 (pair, 1)) & 0x7fffffffu) == 0;
+}
+#endif
+
 struct Reverb
 {
     static constexpr int lines = 8;
@@ -374,15 +385,8 @@ struct Reverb
         if (asleep)
         {
 #ifdef FOUNDRY_NEON
-            // Check a silent mixer tick at once. Ignore sign bits only.
-            if (n == 16)
-            {
-                auto bits = [&] (int k) { return vreinterpretq_u32_f32 (vld1q_f32 (in + k)); };
-                const auto all = vorrq_u32 (vorrq_u32 (bits (0), bits (4)), vorrq_u32 (bits (8), bits (12)));
-                const auto pair = vorr_u32 (vget_low_u32 (all), vget_high_u32 (all));
-                if (((vget_lane_u32 (pair, 0) | vget_lane_u32 (pair, 1)) & 0x7fffffffu) == 0)
-                    return;
-            }
+            if (n == 16 && silentSend (in))
+                return;
 #endif
             while (s < n && in[s] == 0.0f)
                 ++s;
@@ -716,6 +720,10 @@ struct Delay
         int s = 0;
         if (asleep)
         {
+#ifdef FOUNDRY_NEON
+            if (n == 16 && silentSend (in))
+                return;
+#endif
             while (s < n && in[s] == 0.0f)
                 ++s;
             if (s == n)

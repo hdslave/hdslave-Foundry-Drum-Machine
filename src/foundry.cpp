@@ -745,22 +745,18 @@ struct FlushDenormals
 };
 
 #ifdef FOUNDRY_NEON
-inline bool voiceEdit (const clap_event_header* e)
-{
-    if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE ||
-        e->size < sizeof (clap_event_param_value))
-        return false;
-    const auto id = reinterpret_cast<const clap_event_param_value*> (e)->param_id;
-    return id >= voiceIdBase && id < idLimit;
-}
-
-inline uint32_t returnFaderId (const clap_event_header* e)
+inline uint32_t eventParamId (const clap_event_header* e)
 {
     if (e->space_id != CLAP_CORE_EVENT_SPACE_ID || e->type != CLAP_EVENT_PARAM_VALUE ||
         e->size < sizeof (clap_event_param_value))
         return CLAP_INVALID_ID;
-    const auto id = reinterpret_cast<const clap_event_param_value*> (e)->param_id;
-    return (id == M::revLevel || id == M::dlyLevel) ? id : CLAP_INVALID_ID;
+    return reinterpret_cast<const clap_event_param_value*> (e)->param_id;
+}
+
+inline bool tickEdit (const Engine& engine, uint32_t id)
+{
+    return (id >= voiceIdBase && id < idLimit)
+        || ((id == M::kitTune || id == M::kitDecay) && engine.kitAudioMode && engine.sh.neon && engine.masterValid);
 }
 
 // Hosts may repeat a knob at every frame. Look ahead only through exact
@@ -860,7 +856,7 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
 #ifdef FOUNDRY_NEON
         while (boundary < count && repeatsValue (p, in->get (in, boundary)))
             ++boundary;
-        // Voice controls are sampled only at a strike or a control tick.
+        // Voice controls, Kit Tune and Kit Decay are read at strikes or ticks.
         // Return faders (Reverb/Delay Level) scale only the wet output of the
         // block loops when those effects are awake and settled.
         alignas (16) float revRamp[tick], dlyRamp[tick];
@@ -868,8 +864,9 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
         if (boundary < count)
         {
             const auto* first = in->get (in, boundary);
-            const uint32_t fader = p.engine.sh.neon && p.engine.masterValid ? returnFaderId (first) : CLAP_INVALID_ID;
-            if (voiceEdit (first) || fader != CLAP_INVALID_ID)
+            const uint32_t firstId = eventParamId (first);
+            const bool fader = (firstId == M::revLevel || firstId == M::dlyLevel) && p.engine.sh.neon && p.engine.masterValid;
+            if (fader || tickEdit (p.engine, firstId))
             {
                 const int64_t nextHit = p.engine.nextDueAfterNow();
                 if (nextHit > p.engine.now)
@@ -879,12 +876,12 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
                     const int span = (int) (stop - done);
                     const bool revOk = p.engine.reverbAudioMode && p.engine.reverb.canBlock (span);
                     const bool dlyOk = p.engine.delayAudioMode && p.engine.delay.canBlock (span);
-                    auto canCoalesce = [&] (const clap_event_header* e) {
-                        if (voiceEdit (e)) return true;
-                        const uint32_t id = returnFaderId (e);
-                        return (id == M::revLevel && revOk) || (id == M::dlyLevel && dlyOk);
+                    auto canCoalesce = [&] (uint32_t id) {
+                        if (id == M::revLevel) return revOk;
+                        if (id == M::dlyLevel) return dlyOk;
+                        return tickEdit (p.engine, id);
                     };
-                    if (first->time < stop && canCoalesce (first))
+                    if (first->time < stop && canCoalesce (firstId))
                     {
                         uint32_t scan = boundary;
                         uint32_t firstFader = count;
@@ -895,8 +892,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
                         {
                             const auto* e = in->get (in, scan);
                             if (e->time >= stop) break;
-                            if (!canCoalesce (e)) { blocked = true; break; }
-                            const uint32_t id = returnFaderId (e);
+                            const uint32_t id = eventParamId (e);
+                            if (!canCoalesce (id)) { blocked = true; break; }
                             if (id == M::revLevel || id == M::dlyLevel)
                             {
                                 if (firstFader == count) firstFader = scan;

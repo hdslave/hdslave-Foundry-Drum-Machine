@@ -449,7 +449,7 @@ struct Voice
             controlMode = ctrlMixOnly;
         else if ((noLfo || target == lfoCutoff) && noDuck && filterMode && settled)
             controlMode = ctrlFilterOnly;
-        else if (target == lfoTune && !noLfo && !filterMode && noDuck && settled)
+        else if (target == lfoTune && !noLfo && noDuck && settled)
             controlMode = ctrlTuneLfo;
         else
             controlMode = ctrlFull;
@@ -492,6 +492,10 @@ struct Voice
             if (controlMode == ctrlTuneLfo)
             {
                 controlTuneLfo (sh);
+                // Pitch modulation leaves the drive and mix alone. The filter
+                // envelope still advances every tick, including after a hit.
+                if (filterMode)
+                    updateFilter (sh, lfoTune);
                 return;
             }
             controlFull (sh, fresh, target);

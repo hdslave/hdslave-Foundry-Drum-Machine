@@ -778,6 +778,33 @@ void waveMenu (const clap_plugin_factory* f, Stick& stick)
     usb.file ("Samples/far.wav", wavFile (far));
     menu = {};
     menu.offered = true;
+    // With no room to report the first Mix gesture, a file must stay unassigned
+    // so a retry still turns Mix up. Fill the queue with actual model taps.
+    {
+        Host busy (f, false);
+        CHECK (loaded (busy, stateOf (plain (0), {})));
+        busy.start();
+        busy.screen->on_open (busy.p, 780, 285);
+        busy.output.room = 0;
+        for (unsigned i = 0; i < sp16::Edits::capacity / 3; ++i)
+            busy.tap (i % 2 ? 580 : 734, 100);
+        busy.block();
+        const auto* browser = static_cast<const sixteen_plugin_sample_menu_t*> (busy.p->get_extension (busy.p, SIXTEEN_EXT_SAMPLE_MENU));
+        CHECK (browser && browser->load);
+        char reason[64] {};
+        const auto path = stick.root + "/Samples/near.wav";
+        const auto before = saved (busy);
+        CHECK (!browser->load (busy.p, wd, path.c_str(), reason, sizeof reason));
+        CHECK (*reason && saved (busy) == before);
+        busy.output.room = 10000;
+        busy.block();
+        CHECK (browser->load (busy.p, wd, path.c_str(), reason, sizeof reason));
+        busy.block();
+        const auto mix = voiceId (wd, V::waveMix);
+        CHECK (fileOf (busy, wd) == "Samples/near.wav" && busy.get (mix) == 1);
+        CHECK (busy.output.open.empty() && !busy.output.changes.empty() && busy.output.changes.back() == mix);
+        busy.screen->on_close (busy.p);
+    }
     Host h (f, false);
     CHECK (loaded (h, stateOf (plain (0), {})));
     h.start();

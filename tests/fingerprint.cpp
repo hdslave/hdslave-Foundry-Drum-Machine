@@ -120,7 +120,8 @@ uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool rese
     };
 
     const uint64_t frames = (uint64_t) (s.seconds * s.rate);
-    std::vector<float> left (s.block), right (s.block), keyL (s.block), keyR (s.block);
+    // Leave a guard after each channel, including a short last block.
+    std::vector<float> left (s.block + 3), right (s.block + 3), keyL (s.block + 3), keyR (s.block + 3);
     // Dense automation can have several events per frame. Walk the timeline
     // once, preserving source order at a tie and the type order below.
     std::vector<const Event*> timeline;
@@ -195,12 +196,23 @@ uint64_t render (const Scenario& s, std::vector<float>* mix = nullptr, bool rese
         p.audio_outputs_count = 2;
         p.in_events = &in.events;
         p.out_events = &out;
+        constexpr float guard = 12345.0f;
+        for (auto* channel : { outs[0], outs[1], keys[0], keys[1] })
+            std::fill_n (channel + n, 3, guard);
         if (!at && reset)
         {
             if (plugin->process (plugin, &p) == CLAP_PROCESS_ERROR) std::abort();
             plugin->reset (plugin);
         }
         if (plugin->process (plugin, &p) == CLAP_PROCESS_ERROR) std::abort();
+        for (auto* channel : { outs[0], outs[1], keys[0], keys[1] })
+            for (unsigned i = n; i < n + 3; ++i)
+                if (channel[i] != guard)
+                {
+                    std::fprintf (stderr, "Write past %u frames in %s at block starting %llu\n",
+                                  n, s.name.c_str(), (unsigned long long) at);
+                    std::abort();
+                }
         // The hash stores the mono SC Key once. Both port channels must carry it.
         if (std::memcmp (keyL.data(), keyR.data(), n * sizeof (float)))
         {
@@ -499,6 +511,42 @@ int sp16NeonChecks()
     cold.events.push_back ({ 9911, Event::param, "Reverb Pre-Delay", 0 });
     checkCold ("cold edits", 0xb40e0e7d09d00119ull);
     std::printf ("SP-16 cold hits: 5 block sizes, %d changed\n", failures - beforeCold);
+
+    // A moving kit control is heard by the next strike, including one queued
+    // by a nudge. Keep the pitch LFO and filter envelope moving between hits.
+    Scenario motion {};
+    motion.rate = 44100;
+    motion.seconds = 0.08;
+    motion.preset = "techno-909";
+    motion.values = { { "SD Duck", 0 }, { "SD Flt Type", 1 }, { "SD Cutoff", .3 }, { "SD Flt Env", .7 }, { "SD Flt Decay", .2 },
+                      { "SD LFO Target", 1 }, { "SD LFO Depth", .8 }, { "SD LFO Rate", 7 }, { "BD Nudge", 1 } };
+    for (unsigned i = 0; i < 192; ++i)
+    {
+        motion.events.push_back ({ i, Event::param, "Kit Tune", double (i % 12) - 6 });
+        motion.events.push_back ({ i, Event::param, "Kit Decay", (i % 19) / 10. - .9 });
+        if (i == 7 || i == 42 || i == 109)
+            motion.events.push_back ({ i, Event::param, "Volume", i == 42 ? 4. : -6. });
+        if (i == 0 || i == 17 || i == 66 || i == 127)
+            for (int drum : { 0, 2, 7, 9 })
+                motion.events.push_back ({ i, Event::noteOn, "", double (padKey (drum)), .9 });
+    }
+    motion.events.push_back ({ 257, Event::param, "SD Cutoff", .5 });
+    motion.events.push_back ({ 381, Event::param, "SD Duck", .2 });
+    motion.events.push_back ({ 513, Event::param, "SD Flt Type", 2 });
+    motion.events.push_back ({ 620, Event::param, "SD Duck", 0 });
+    motion.events.push_back ({ 1101, Event::param, "SD Flt Type", 0 });
+    const int beforeMotion = failures;
+    for (unsigned block : { 1, 3, 5, 7, 11, 15, 16, 37, 64, 128 })
+    {
+        motion.block = block;
+        const uint64_t hash = render (motion);
+        if (hash != 0x10c8f78df4708b05ull)
+        {
+            std::fprintf (stderr, "SP-16 kit motion: block %u produced %016llx\n", block, (unsigned long long) hash);
+            ++failures;
+        }
+    }
+    std::printf ("SP-16 kit motion: 10 block sizes, %d changed\n", failures - beforeMotion);
     return failures;
 }
 #endif

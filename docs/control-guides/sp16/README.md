@@ -86,8 +86,10 @@ Each drum holds one WAV file. Put your files in the **Samples** folder at the ro
 
 1. Tap a drum and choose **VOICE → WAVE**, the last tab. Tap **LOAD**. DriftOS opens **BROWSE**, the same menu that loads a sample onto a track, at the drum's file. The title names the drum.
 2. Turn the selector to a file and press it. The mark beside the name shows what the drum plays. BROWSE stays open, so you can hit the drum and try another file. PREVIEW, SORT, search and your other drives work as they do for a track. AIFF, FLAC and MP3 files are greyed out because Foundry plays WAV only.
-3. **BACK** returns to Foundry. The first file you load sets **Mix** to 100 %, so you hear the file alone. Turn **Mix** down to bring the synth drum back in. At 50 % both play at full level. The badge on the drum's pad reads **WAV** while its file plays alone.
+3. **BACK** returns to Foundry. If **Mix** is at zero, loading your first file sets it to 100 % so you hear the file alone. Otherwise Foundry keeps your setting. Turn **Mix** down to bring the synth drum back in. At 50 % both play at full level. The badge on the drum's pad reads **WAV** while its file plays alone.
 4. **PREV** and **NEXT** step through the other files in the same folder. With **SELECT** switched to **PLAY**, each one sounds as it loads. **CLEAR** takes the file off the drum.
+
+If you see **Edits pending, try again**, the file has not been assigned. Wait a moment and select it again.
 
 On a DriftOS from before this menu opened for plug-ins, **LOAD** shows Foundry's own list of the **Samples** folder instead. The selector moves the bar and its push opens a folder or loads a file. By touch, tap a row twice. **BACK** goes up a folder and **CANCEL** leaves the drum as it was.
 

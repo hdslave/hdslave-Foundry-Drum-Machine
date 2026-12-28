@@ -65,7 +65,7 @@ struct Engine
     double appliedRate = 0.0, appliedBpm = 0.0;
     bool masterValid = false;
 #ifdef FOUNDRY_NEON
-    bool reverbAudioMode = false, delayAudioMode = false;
+    bool reverbAudioMode = false, delayAudioMode = false, kitAudioMode = false;
     const float* revLevelRamp = nullptr;
     const float* dlyLevelRamp = nullptr;
 #endif
@@ -310,12 +310,23 @@ struct Engine
                 return;
             // A return fader only scales the wet signal. Reuse the coefficients
             // if the last setup ran in the same audio mode. Activation, tempo
-            // changes and every other edit still go through the full setup.
+            // changes and other effect edits still use the full setup.
             if (((id == M::revLevel && reverbAudioMode) || (id == M::dlyLevel && delayAudioMode))
                 && masterValid && m[id] != value && neonAudioMode())
             {
                 (id == M::revLevel ? reverb.level : delay.level) = value;
                 appliedM[id] = m[id] = value;
+                return;
+            }
+            // Kit Tune and Kit Decay are read at strikes. The choke and duck
+            // coefficients are unchanged if they were set in this mode.
+            if ((id == M::kitTune || id == M::kitDecay) && kitAudioMode && masterValid
+                && m[id] != value && neonAudioMode())
+            {
+                appliedM[id] = m[id] = value;
+                sh.kitTune = m[M::kitTune];
+                if (id == M::kitDecay)
+                    sh.kitDecay = std::exp2 (1.5f * value);
                 return;
             }
 #endif
@@ -431,6 +442,9 @@ struct Engine
         auto moved = [&] (uint32_t id) { return rateMoved || m[id] != appliedM[id]; };
         if (moved (M::kitTune) || moved (M::kitDecay) || moved (M::chokeTime) || moved (M::scRelease))
         {
+#ifdef FOUNDRY_NEON
+            kitAudioMode = neonAudioMode();
+#endif
             sh.kitTune = m[M::kitTune];
             sh.kitDecay = std::exp2 (1.5f * m[M::kitDecay]);
             sh.chokeCoef = decayCoef (chokeMs (m[M::chokeTime]) * 0.001f, r);
@@ -1019,10 +1033,25 @@ struct Engine
             else
 #endif
             chunk (left + done, right ? right + done : nullptr, (int) n, phase);
-            if (keyL)
-                std::memcpy (keyL + done, key, sizeof (float) * (size_t) n);
-            if (keyR)
-                std::memcpy (keyR + done, key, sizeof (float) * (size_t) n);
+#ifdef FOUNDRY_NEON
+            // The two side-chain channels carry the same mono signal.
+            if (n == tick && keyL && keyR)
+            {
+                for (int i = 0; i < tick; i += 4)
+                {
+                    const auto x = vld1q_f32 (key + i);
+                    vst1q_f32 (keyL + done + i, x);
+                    vst1q_f32 (keyR + done + i, x);
+                }
+            }
+            else
+#endif
+            {
+                if (keyL)
+                    std::memcpy (keyL + done, key, sizeof (float) * (size_t) n);
+                if (keyR)
+                    std::memcpy (keyR + done, key, sizeof (float) * (size_t) n);
+            }
             now += n;
             done += (uint32_t) n;
         }
@@ -1150,6 +1179,10 @@ struct Engine
         }
         alignas (16) float level[tick];
         const bool gliding = gainFrames > 0;
+        // The final vector may extend past n. Pad that vector without
+        // advancing the gain ramp beyond the samples the host requested.
+        if (gliding && (n & 3))
+            vst1q_f32 (level + (n & ~3), vdupq_n_f32 (0.0f));
         for (int i = 0; gliding && i < n; ++i)
         {
             if (gainFrames > 0)
@@ -1177,13 +1210,15 @@ struct Engine
                 }
                 else if (clip == 2)
                     x = vminq_f32 (vmaxq_f32 (x, vdupq_n_f32 (-0.98f)), vdupq_n_f32 (0.98f));
-                vst1q_f32 (mix + i, x);
+                if (i + 4 <= n)
+                    vst1q_f32 (out + i, x);
+                else
+                {
+                    vst1q_f32 (mix + i, x);
+                    for (int j = i; j < n; ++j)
+                        out[j] = mix[j];
+                }
             }
-            int i = 0;
-            for (; i + 4 <= n; i += 4)
-                vst1q_f32 (out + i, vld1q_f32 (mix + i));
-            for (; i < n; ++i)
-                out[i] = mix[i];
         };
         finish (mixL, left);
         if (right)

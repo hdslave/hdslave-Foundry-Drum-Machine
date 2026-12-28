@@ -242,35 +242,38 @@ template <Pass one, Pass two> [[gnu::always_inline]] inline void filterRow (Svf&
         f.run (x, low, band);
         return pass == Pass::low ? low : pass == Pass::band ? band * f.k : x - f.k * band - low;
     };
-    first[0] = alone (a, one, in[0]);
+    // Only the 909 snare also needs the first filter's output.
+    float last = alone (a, one, in[0]);
+    if (first) first[0] = last;
     if (n > 1)
     {
         Duo f (a, b);
-        auto between = vld1_dup_f32 (first);
+        auto between = vdup_n_f32 (last);
         for (int i = 1; i < n; ++i)
         {
             const auto x = vld1_lane_f32 (in + i, between, 0);
             F2 low, kb;
             f.run (x, low, kb);
             between = vdup_lane_f32 (answer<one> (x, low, kb), 0);
-            vst1_lane_f32 (first + i, between, 0);
+            if (first) vst1_lane_f32 (first + i, between, 0);
             vst1_lane_f32 (second + i - 1, answer<two> (x, low, kb), 1);
         }
         f.keep (a, b);
+        last = vget_lane_f32 (between, 0);
     }
-    second[n - 1] = alone (b, two, first[n - 1]);
+    second[n - 1] = alone (b, two, last);
 }
-FOUNDRY_HOT (15, void, filterHighHigh, (Svf& a, Svf& b, const float* in, float* first, float* second, int n), (a, b, in, first, second, n))
+FOUNDRY_HOT (15, void, filterHighHigh, (Svf& a, Svf& b, const float* in, float* out, int n), (a, b, in, out, n))
 {
-    filterRow<Pass::high, Pass::high> (a, b, in, first, second, n);
+    filterRow<Pass::high, Pass::high> (a, b, in, nullptr, out, n);
 }
 FOUNDRY_HOT (16, void, filterLowHigh, (Svf& a, Svf& b, const float* in, float* first, float* second, int n), (a, b, in, first, second, n))
 {
     filterRow<Pass::low, Pass::high> (a, b, in, first, second, n);
 }
-FOUNDRY_HOT (56, void, filterHighLow, (Svf& a, Svf& b, const float* in, float* first, float* second, int n), (a, b, in, first, second, n))
+FOUNDRY_HOT (56, void, filterHighLow, (Svf& a, Svf& b, const float* in, float* out, int n), (a, b, in, out, n))
 {
-    filterRow<Pass::high, Pass::low> (a, b, in, first, second, n);
+    filterRow<Pass::high, Pass::low> (a, b, in, nullptr, out, n);
 }
 // The low pass on `io` and `share` of the band pass's answer to `in`, a sample behind it.
 FOUNDRY_HOT (17, void, filterAdded, (Svf& band, Svf& low, const float* in, float share, float* io, int n), (band, low, in, share, io, n))
@@ -648,7 +651,7 @@ FOUNDRY_HOT (51, bool, snareRing, (Voice& v, float* out, int n), (v, out, n))
         r.keep (v.res[0], v.res[1]);
     }
     noise (v.noise, hiss, n);
-    filterHighLow (v.f[0], v.f[1], hiss, hiss, nz, n);
+    filterHighLow (v.f[0], v.f[1], hiss, nz, n);
     {
         const float fall = v.ec[1];
         float e = v.e[1];
@@ -1132,7 +1135,7 @@ FOUNDRY_HOT (12, bool, metal909, (Voice& v, float* out, int n, float level), (v,
 {
     Run m, s, word;
     metal (v, m, n);
-    filterHighHigh (v.f[0], v.f[3], m, word, s, n);
+    filterHighHigh (v.f[0], v.f[3], m, s, n);
     if (v.x[4] > 0.0f)
         filterAdded (v.f[1], v.f[4], m, v.x[4], s, n);
     else
