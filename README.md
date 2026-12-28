@@ -749,7 +749,7 @@ The ARMv7 binaries used for the comparisons have these SHA-256 digests.
 | `0.8.0-sp16.1` | `b7e57482a5ab966f05f0b98283bf99a41c6cb95985539c67b22e7e9bdc6df8b3` |
 | `0.8.0-sp16.2` | `a5698abdeaca54fc989423a248a599f93fa8df57dd1aae6b40dea2ac66bb84e9` |
 | `0.8.0-sp16.3` | `744d35846252c7ae07bb14f0e888ff0568a7b716d2597bdc920defed14566f6c` |
-| `0.8.0-sp16.4` | `9e24452cf7a01cb72516fb3a30b2ca13c98658e2495347be341702170a2e4bc1` |
+| `0.8.0-sp16.4` | `e7f52adf4186a4bc91000561d229812459437d3a13829db26a05035de326f5ca` |
 
 #### Independent drum tails in 0.7.2-sp16.4
 
@@ -860,15 +860,15 @@ The filtered 909 test sets **Flt Type** to **LP**, Drive to 60% and the LFO to T
 
 | Scene | 0.8.0-sp16.3 mean / peak | 0.8.0-sp16.4 mean / peak |
 | --- | ---: | ---: |
-| Silent | 1,719.0 / 1,719 | 1,535.0 / 1,535 |
-| Four-drum beat | 80,677.7 / 98,348 | 80,161.8 / 97,875 |
-| Repeated 16-pad strikes | 222,753.0 / 271,784 | 221,754.0 / 270,815 |
-| Repeated strikes with a 12-sample double | 224,660.0 / 308,097 | 223,664.3 / 307,111 |
-| Kit Tune every sample in the strike block | 232,532.2 / 1,560,061 | 223,145.7 / 340,983 |
-| Kit Decay every sample in the strike block | 233,213.4 / 1,626,812 | 224,054.4 / 440,516 |
-| 909 with drive, low-pass filter and pitch LFO on all drums | 306,013.9 / 425,042 | 276,953.7 / 387,390 |
-| A WAV file under all sixteen drums | 221,075.1 / 321,075 | 220,114.2 / 320,158 |
-| Reverb and delay levels moving together | 68,213.4 / 124,939 | 67,689.3 / 123,827 |
+| Silent | 1,719.0 / 1,719 | 1,534.0 / 1,534 |
+| Four-drum beat | 80,677.7 / 98,348 | 80,161.0 / 97,887 |
+| Repeated 16-pad strikes | 222,753.0 / 271,784 | 221,753.5 / 270,851 |
+| Repeated strikes with a 12-sample double | 224,660.0 / 308,097 | 223,664.0 / 307,181 |
+| Kit Tune every sample in the strike block | 232,532.2 / 1,560,061 | 223,146.1 / 341,144 |
+| Kit Decay every sample in the strike block | 233,213.4 / 1,626,812 | 224,054.9 / 440,677 |
+| 909 with drive, low-pass filter and pitch LFO on all drums | 306,013.9 / 425,042 | 276,953.5 / 387,460 |
+| A WAV file under all sixteen drums | 221,075.1 / 321,075 | 220,114.7 / 320,302 |
+| Reverb and delay levels moving together | 68,213.4 / 124,939 | 67,689.9 / 124,042 |
 
 The stereo and side-chain hashes matched in all 151 comparisons. The cache model counted more misses with both effects
 returns moving. Physical SP-16 timing and listening remain pending.
