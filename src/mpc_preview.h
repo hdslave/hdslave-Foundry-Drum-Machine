@@ -79,8 +79,12 @@ struct WavePreview
                 if (at == b.frames) fade = last;
             }
             fade = std::fabs (fade) > 0.00001f ? fade * 0.9f : 0.f;
-            left[i] = std::clamp (left[i] + last, -1.f, 1.f);
-            if (right) right[i] = std::clamp (right[i] + last, -1.f, 1.f);
+            // Limit only the audition. With Clip off the kit can exceed unity.
+            auto mix = [this] (float sample) {
+                return sample + std::clamp (last, std::min (0.f, -1.f - sample), std::max (0.f, 1.f - sample));
+            };
+            left[i] = mix (left[i]);
+            if (right) right[i] = mix (right[i]);
         }
         if (at < b.frames || fade) return true;
         last = 0;

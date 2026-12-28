@@ -127,10 +127,10 @@ void browseFiles (Plugin& p)
             p.fileError = "AUDIO NOT READY";
             return;
         }
-        // Reuse the preview's decode for a load if the file is still there
-        // and unchanged. The audio thread only has a short private copy.
+        // Repeated Plus can reuse a preview. Read again on Push because a
+        // replacement on the card can have the same size and modification time.
         auto& trial = p.trial;
-        if (std::strcmp (trial.path, path) || !f.current (trial))
+        if (action != Plugin::listen || std::strcmp (trial.path, path) || !f.current (trial))
         {
             wavefile::release (trial.info.wave);
             trial = {};

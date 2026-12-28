@@ -8,6 +8,8 @@
 //   host Foundry.clap OUT_FOLDER
 #include "wav.h"
 #include <sys/stat.h>
+#include <utime.h>
+#include "../src/mpc_preview.h"
 #include "../src/fx.h"
 #include "../src/params.h"
 #include "../src/melodee_screen.h"
@@ -467,6 +469,15 @@ void testPadLights()
 // Use the MPC bindings and callback boundary, including a load before the first audio block.
 void testWavePage (const std::string& folder)
 {
+    // A silent audition must preserve the kit's headroom when Clip is off.
+    {
+        foundry::WavePreview preview;
+        const int16_t silence[2] {};
+        float left[] { 1.25f, -1.25f }, right[] { -1.5f, 1.5f };
+        CHECK (preview.start ({ silence, 2 }, 48000));
+        preview.render (left, right, 2);
+        CHECK (left[0] == 1.25f && left[1] == -1.25f && right[0] == -1.5f && right[1] == 1.5f);
+    }
     const std::string samples = folder + "/kit-test";
     ::mkdir (samples.c_str(), 0755);
     setenv ("MELODEE_SAMPLES", samples.c_str(), 1);
@@ -687,6 +698,37 @@ void testWavePage (const std::string& folder)
     a.play (1024, {}, l, r);
     CHECK (peakOf (l) == 0);
     step (-1);
+    input (MELODEE_SCREEN_WHEEL, -1);
+    CHECK (firstKnob() == a.id ("BD Wave Mix"));
+    // Replace a file with another of the same size and timestamp after Plus.
+    // Push must load the current contents, including on a coarse filesystem clock.
+    CHECK (writeWav (file.c_str(), tone, tone, 48000));
+    utimbuf stamp { 1700000000, 1700000000 };
+    CHECK (::utime (file.c_str(), &stamp) == 0);
+    push();
+    step (1);
+    for (size_t i = 0; i < tone.size(); ++i) tone[i] = i & 16 ? 0.5f : -0.5f;
+    CHECK (writeWav (file.c_str(), tone, tone, 48000));
+    CHECK (::utime (file.c_str(), &stamp) == 0);
+    push();
+    CHECK (a.value ("BD Wave Mix") == 1.0 && hasPath ("Samples/strike.wav"));
+    const auto updated = save (a);
+    Instance restored;
+    CHECK (load (restored, updated));
+    CHECK (play (a) == play (restored));
+    // Panic must reach both the active WAV and any overlapping hit within 20 ms.
+    for (int cc : { 120, 123 })
+    {
+        Instance panic;
+        CHECK (load (panic, updated));
+        panic.setup ({{ "Choke Time", 1.0 }, { "Overlap", 1.0 }});
+        panic.render (4096, 128, l, r, [] (uint64_t) { return Transport {}; },
+                      [cc] (uint64_t at, uint32_t, Events& e) {
+            if (at == 0 || at == 512) e.note (0, CLAP_EVENT_NOTE_ON, 36, 1.0);
+            if (at == 1024) e.midi (0, 0xb0, cc, 0);
+        });
+        CHECK (peakOf (l, 512, 1024) > 0.01 && peakOf (l, 1024 + 960) < 1e-6);
+    }
     CHECK (std::remove (file.c_str()) == 0);
     Instance missing, original;
     CHECK (load (missing, saved) && save (missing) == saved);

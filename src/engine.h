@@ -127,6 +127,10 @@ struct Engine
                 voices[v].choke();
 #ifdef FOUNDRY_SP16
                 voices[v].hostFadeLimit = limit;
+#elif defined(FOUNDRY_MPC)
+                // Bound a sample's panic fade just like its overlap tails.
+                // Keep the original choke time for a circuit playing alone.
+                if (voices[v].file.own) voices[v].hostFadeLimit = limit;
 #endif
             }
             int keep = 0;
