@@ -162,8 +162,14 @@ struct Screen
     {
         if (kind == MELODEE_SCREEN_WHEEL)
         {
+#ifdef FOUNDRY_MPC
+            const int wave = waveBank() ? bank - kitEnd() : -1;
+#endif
             pad = (pad + delta % voiceCount + voiceCount) % voiceCount;
             bank = 0;
+#ifdef FOUNDRY_MPC
+            if (wave >= 0) bank = kitEnd() + wave;
+#endif
         }
         else if (kind == MELODEE_SCREEN_STEP)
         {
@@ -239,6 +245,13 @@ struct Screen
         }
         std::snprintf (number, sizeof number, "MODEL  %s", modelChoices[model]);
         g.text (7, 129, number, quiet);
+#ifdef FOUNDRY_MPC
+        if (!bank)
+        {
+            g.box (86, 127, 43, 13, acid);
+            g.text (90, 129, "- WAV", night);
+        }
+#endif
         if (h.frame >= 0) g.print (133, 32, 182, 109, (h.frame % 2)*182, 218 + (h.frame/2)*109);
         for (int k = 0; k < 4; ++k)
         {
@@ -324,7 +337,11 @@ struct Screen
         {
             g.box (5, 143, 310, 38, night);
             g.text (8, 146, "WHEEL  SELECT PAD     PUSH  AUDITION", paper);
+#ifdef FOUNDRY_MPC
+            g.text (8, 162, bank ? "-/+    VOICE, KIT AND WAV BANKS" : "MINUS THEN PUSH    BROWSE WAV FILES", acid);
+#else
             g.text (8, 162, "-/+    VOICE AND KIT KNOB BANKS", acid);
+#endif
         }
         dirty = false;
         lastPaint = c.time_ms;

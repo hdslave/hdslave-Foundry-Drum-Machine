@@ -9,6 +9,7 @@
 #include "screen.h"
 #ifdef FOUNDRY_MPC
 #include "sp16_waves.h"
+#include "mpc_preview.h"
 #endif
 #ifdef FOUNDRY_SP16
 #include "ui/sp16_panel.h"
@@ -89,7 +90,12 @@ struct Plugin
     Screen screen;
 #ifdef FOUNDRY_MPC
     sp16::WaveFiles files;
-    enum Browse { none, open, select, back, clear } browse = none;
+    WavePreview preview;
+    sp16::WaveFiles::Slot trial; // decoded on the main thread, reusable for the highlighted file
+    enum Browse { none, open, select, back, close, listen, confirm, clear } browse = none;
+    char lastName[wavefile::pathSize] {};
+    int wheel = 0;
+    bool confirming = false;
     const char* fileError = nullptr;
 #endif
     PadLights lights;
@@ -331,6 +337,7 @@ void handle (Plugin& p, const clap_event_header* e)
                 if (m->data[1] == 120 || m->data[1] == 123)
                 {
                     p.auditions.discard();
+                    p.preview.reset();
                     p.engine.hostChoke ({});
                 }
 #endif
@@ -419,9 +426,9 @@ void setAll (Plugin& p, const float* values, const sp16::Paths* paths = nullptr)
 #ifdef FOUNDRY_SP16
     finishEdit (p, false);
 #else
-    p.files.close();
-    p.browse = Plugin::none;
-    p.fileError = nullptr;
+    closeBrowser (p);
+    *p.lastName = *p.files.where = 0; // a new kit has its own starting point
+    p.screen.dirty = true;
 #endif
     const auto waves = readWaves (p, paths);
 #else
@@ -469,8 +476,11 @@ bool loadWaves (const clap_istream* stream, sp16::Paths& paths)
 {
     char tag[4] = {};
     uint32_t header[2] = {};
-    if (! readAll (stream, tag, 4) || std::memcmp (tag, wavesTag, 4) != 0)
-        return true; // the end, or something of a later version's
+    // Legacy kits end exactly after the parameters. A partial tag is a failed read.
+    const int64_t got = stream->read (stream, tag, sizeof tag);
+    if (got == 0) return true;
+    if (got < 0 || got > 4 || !readAll (stream, tag + got, 4 - got)) return false;
+    if (std::memcmp (tag, wavesTag, 4) != 0) return true; // a later extension
     if (! readAll (stream, header, sizeof (header)))
         return false;
     if (header[0] != wavesVersion)
@@ -711,6 +721,9 @@ bool pluginInit (const clap_plugin* plugin)
 void pluginDestroy (const clap_plugin* plugin)
 {
     auto* p = &of (plugin);
+#ifdef FOUNDRY_MPC
+    closeBrowser (*p);
+#endif
 #ifdef FOUNDRY_WAVES
     settleWaves (*p);
     for (const Wave* wave : p->engine.waves)
@@ -741,6 +754,10 @@ bool pluginActivate (const clap_plugin* plugin, double rate, uint32_t, uint32_t 
 void pluginDeactivate (const clap_plugin* plugin)
 {
     of (plugin).active = false;
+#ifdef FOUNDRY_MPC
+    closeBrowser (of (plugin));
+    of (plugin).preview.reset();
+#endif
     settleWaves (of (plugin));
 }
 #else
@@ -752,11 +769,20 @@ bool pluginStart (const clap_plugin*) { return true; }
 // decides to stop must still play. Taps older than 500 ms are dropped when taken.
 void pluginStop (const clap_plugin*) {}
 #else
-void pluginStop (const clap_plugin* plugin) { of (plugin).auditions.discard(); }
+void pluginStop (const clap_plugin* plugin)
+{
+    of (plugin).auditions.discard();
+#ifdef FOUNDRY_MPC
+    of (plugin).preview.reset();
+#endif
+}
 #endif
 void pluginReset (const clap_plugin* plugin)
 {
     of (plugin).auditions.discard();
+#ifdef FOUNDRY_MPC
+    of (plugin).preview.reset();
+#endif
     of (plugin).engine.reset();
     of (plugin).meter.clear();
 }
@@ -999,7 +1025,8 @@ clap_process_status pluginProcess (const clap_plugin* plugin, const clap_process
     // silent gaps before delayed hits, echoes and hits heard only on SC Key.
     // Active sample voices are already included in idle(). During playback
     // the MPC keeps instruments running, including across silent file gaps.
-    if (!p.engine.playing && !p.engine.idle() && p.host->request_process)
+    const bool previewing = p.preview.render (left, right, frames);
+    if ((previewing || (!p.engine.playing && !p.engine.idle())) && p.host->request_process)
         p.host->request_process (p.host);
 #elif defined(FOUNDRY_SP16)
     if (p.engine.playingWave() && p.host->request_process)
@@ -1015,6 +1042,15 @@ bool screenDraw (const void* plugin, const melodee_screen_frame_t* c)
         || c->height != MELODEE_SCREEN_PAGE_HEIGHT || c->stride < c->width) return false;
     auto& p = of (static_cast<const clap_plugin*> (plugin));
     const bool changed = p.paintPending.exchange (false, std::memory_order_acq_rel);
+#ifdef FOUNDRY_MPC
+    if (p.files.open)
+    {
+        if (!c->redraw_all && !p.screen.dirty && !changed) return false;
+        p.screen.dirty = p.screen.moving = false;
+        drawBrowser (p, *c);
+        return true;
+    }
+#endif
     const bool drew = p.screen.paint (*c, p.values, p.meter, changed);
 #ifdef FOUNDRY_MPC
     if (drew && p.screen.waveBank()) drawFiles (p, *c);

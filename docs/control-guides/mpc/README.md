@@ -2,16 +2,29 @@
 
 Select one of 16 drum voices, shape its circuit and send the hit through the kit effects.
 
-Interface version **0.8.0**. Turn the wheel to select a pad. Minus and Plus move through its voice banks, the shared kit controls and two Wave banks. Push to audition except on the Wave banks, where Push opens the file browser.
+Interface version **0.8.1**. Turn the wheel to select a pad. Minus and Plus move through the drum controls, kit controls and two Wave banks. Push the wheel to audition the drum. On a Wave bank, Push opens the file browser instead.
 
 ## Layer a WAV on a drum
 
-1. Put a WAV in `Melodee/Samples` or a subfolder. Select the drum, then press Minus twice from its first bank.
-2. Push to browse. Turn the wheel to highlight a folder or file. Push to enter or load, Minus to go back, or Plus to close.
-3. Use K1 for **Wave Mix**. At 0% the circuit plays alone. At 50% both layers play at full level. At 100% only the file plays. The first load starts at 100% if Mix was zero. Replacing the file keeps the mix.
-4. Use K2 for level and K3 for tuning. Press Plus for decay, start position and direction. To remove a file, push on either Wave bank, scroll above the first file to **CLEAR WAV** and push. The original file stays on the card.
+1. Put WAV files in `Melodee/Samples` on the card. Subfolders work too.
+2. On **PANEL**, turn the wheel to select a drum. From its first bank, press **Minus** once and **push the wheel**. Check the pad and drum name at the top.
+3. Turn to a folder and push to open it. Turn to a file and press **Plus** to preview up to two seconds. Turn to stop the preview, or press Plus to replay. **Shift + turn** jumps five rows. **Minus** goes up a folder and closes the browser at the top.
+4. **Push** to load. Hit the pad to hear the result through the kit. **K1** sets Wave Mix, **K2** sets file level and **K3** tunes the file. Press Plus for decay, start position and reverse.
+5. **Turn to the next drum** and push to keep building the kit. An empty drum starts on the last file you loaded. A drum with a file opens on its own selection, marked with an asterisk.
 
-A kit can hold up to 8 MB of decoded sample data. The project stores paths. Keep the files at their saved locations when moving a kit. If a file is missing, the circuit still plays and the saved path survives.
+![Preview Metal.wav for A04 Closed Hat](wave-preview.png) ![A04 after loading, with Wave Mix on K1](wave-load.png)
+
+**Mix and replace**
+
+At 0% the circuit plays alone. At 50% both layers play at full level. At 100% only the WAV plays. The first load starts at 100% if Mix was zero. Replacing a WAV keeps your mix. If the browser cannot read the new file, the previous drum stays intact.
+
+**Remove a WAV**
+
+Push on a Wave bank and turn left past the first entry to **CLEAR WAV**. Push once to review the file and again to confirm. Turn away or press Minus to cancel. Clearing removes the assignment from just that drum. The original file stays on the card.
+
+**Save your kit**
+
+The kit holds up to 8 MB of decoded samples and uses the first ten seconds of each file. Split folders with more than 2,000 entries. Save the project after editing and keep the files at their saved locations. If a file is missing, Foundry shows its name and plays the circuit. Restore the file and reopen the project, or choose a replacement.
 
 Turn on **Overlap** in the last kit bank to let separate strikes ring together on drums with Choke off. Older projects open with Overlap off. Flams and rolls keep their original articulation.
 

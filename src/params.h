@@ -21,7 +21,7 @@
 
 #ifndef FOUNDRY_VERSION
 #ifdef FOUNDRY_MPC
-#define FOUNDRY_VERSION "0.8.0"
+#define FOUNDRY_VERSION "0.8.1"
 #else
 #define FOUNDRY_VERSION "0.7.3"
 #endif
