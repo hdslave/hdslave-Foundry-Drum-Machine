@@ -126,9 +126,17 @@ struct Screen
     unsigned hitsSeen = 0;
     bool clockSet = false;
     int voice() const { return padVoice[pad]; }
-    int voiceRows() const { return sharedVoiceControls + typeSpec (voiceSpecs[voice()].type).slots; }
+    // Original rows and kit banks stay where they were. The file controls
+    // occupy the two banks immediately before the first when wrapping.
+    int voiceRows() const { return 34 + typeSpec (voiceSpecs[voice()].type).slots; }
     int voiceBanks() const { return (voiceRows() + 2) / 3; }
-    int bankCount() const { return voiceBanks() + (M::count + 2) / 3; }
+    int kitEnd() const { return voiceBanks() + (M::count + 2) / 3; }
+#ifdef FOUNDRY_MPC
+    bool waveBank() const { return bank >= kitEnd(); }
+    int bankCount() const { return kitEnd() + 2; }
+#else
+    int bankCount() const { return kitEnd(); }
+#endif
 
     void knobs (uint32_t ids[3]) const
     {
@@ -136,6 +144,11 @@ struct Screen
         for (int i = 0; i < 3; ++i)
         {
             const int row = bank * 3 + i;
+#ifdef FOUNDRY_MPC
+            if (waveBank())
+                ids[i] = voiceId (voice(), V::waveMix + 3*(bank - kitEnd()) + i);
+            else
+#endif
             if (bank < voiceBanks())
                 ids[i] = row < voiceRows() ? table().rows[first + row].id : MELODEE_SCREEN_NO_CONTROL;
             else

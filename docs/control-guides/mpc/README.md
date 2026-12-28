@@ -2,7 +2,18 @@
 
 Select one of 16 drum voices, shape its circuit and send the hit through the kit effects.
 
-Interface version **0.7.0**. Turn the wheel to select a pad. Push to audition. Minus and Plus move through its voice banks and the shared kit controls.
+Interface version **0.8.0**. Turn the wheel to select a pad. Minus and Plus move through its voice banks, the shared kit controls and two Wave banks. Push to audition except on the Wave banks, where Push opens the file browser.
+
+## Layer a WAV on a drum
+
+1. Put a WAV in `Melodee/Samples` or a subfolder. Select the drum, then press Minus twice from its first bank.
+2. Push to browse. Turn the wheel to highlight a folder or file. Push to enter or load, Minus to go back, or Plus to close.
+3. Use K1 for **Wave Mix**. At 0% the circuit plays alone. At 50% both layers play at full level. At 100% only the file plays. The first load starts at 100% if Mix was zero. Replacing the file keeps the mix.
+4. Use K2 for level and K3 for tuning. Press Plus for decay, start position and direction. To remove a file, push on either Wave bank, scroll above the first file to **CLEAR WAV** and push. The original file stays on the card.
+
+A kit can hold up to 8 MB of decoded sample data. The project stores paths. Keep the files at their saved locations when moving a kit. If a file is missing, the circuit still plays and the saved path survives.
+
+Turn on **Overlap** in the last kit bank to let separate strikes ring together on drums with Choke off. Older projects open with Overlap off. Flams and rolls keep their original articulation.
 
 [![Foundry on MPC Sample with labeled controls](overview.webp)](overview.webp)
 

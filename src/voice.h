@@ -17,7 +17,7 @@
 
 #include "dsp.h"
 #include "params.h"
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
 #include "wave.h"
 #endif
 
@@ -52,7 +52,7 @@ struct Shared
 #else
     static constexpr bool neon = false;
 #endif
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     WaveRates wave;
     // How a cut-off voice's last sample eases out: 2 ms, whatever the voice. Kept as dcPole is.
     float declick = 0.0f;
@@ -66,7 +66,7 @@ struct Shared
     }
 #endif
 };
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
 static_assert (WaveRates::ticks == tick);
 #endif
 
@@ -187,14 +187,14 @@ struct Voice
 #ifndef FOUNDRY_NEON
     bool fading = false;
 #endif
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     // External panic stops within 20 ms even with a long musical hat or gate fade.
     float hostFadeLimit = 1.0f;
 #endif
     float fadeRate (const Shared& sh) const
     {
         const float coef = ownMute ? muteCoef : sh.chokeCoef;
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         return std::min (coef, hostFadeLimit);
 #else
         return coef;
@@ -260,7 +260,7 @@ struct Voice
         count = 0;
         hold = 0;
         lastFc = prevY = clock = held = 0.0f;
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         if (file.layered)
             file.stop();
 #endif
@@ -541,7 +541,7 @@ struct Voice
 
     // --- A hit ------------------------------------------------------------------------------------------------------
     // `velocity` 0..1 after the curve; `accent` how far the accent lifts it (0 none); `transpose` semitones.
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     // `wave`: the drum's own file, null none. With Wave Mix at 100 % it stands in for the circuit, whose cached
     // coefficients and ring stay as they are.
     void trigger (float velocity, float accent, float transpose, Shared& sh, const Wave* wave = nullptr)
@@ -549,7 +549,7 @@ struct Voice
     void trigger (float velocity, float accent, float transpose, Shared& sh)
 #endif
     {
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         const bool struck = !wave || p[V::waveMix] < 1.0f;
 #else
         constexpr bool struck = true;
@@ -558,7 +558,7 @@ struct Voice
         if (fading || draining)
         {
             clearState(); // a choked voice's tail is gone, not back at full,
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
             declick = lastOut, declickCoef = sh.declickStep(); // and its last sample eases out
 #else
             declick = lastOut, declickCoef = std::exp (-sh.invRate / 0.002f); // and its last sample eases out
@@ -566,7 +566,7 @@ struct Voice
         }
         fading = draining = false;
         fade = 1.0f;
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         hostFadeLimit = 1.0f;
 #endif
         if (struck)
@@ -690,7 +690,7 @@ struct Voice
             attackPos = 1.0f, attackInc = 0.0f;
         gateLeft = p[V::gate] > 0.0f ? (int64_t) (gateMs (p[V::gate]) * 0.001f * sh.rate) : -1;
         active = true;
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         if (wave || file.layered)
             file.start (wave, p, semis, strength, decayMul * sh.kitDecay, lfoPitch, sh.wave, struck, wasActive ? lastOut : 0.0f, sh.neon);
 #endif
@@ -748,7 +748,7 @@ struct Voice
         // Once the source finishes, flush the processing chain with silence. Advancing
         // oscillators or noise here would change the start of the next strike.
         bool alive = false;
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         if (draining || !file.circuit)
 #else
         if (draining)
@@ -767,7 +767,7 @@ struct Voice
             case Type::clave: alive = renderClave (out, n); break;
             case Type::maraca: alive = renderMaraca (out, n); break;
         }
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         if (file.layered && !draining)
         {
             const bool playing = file.render (out, n, p, lfoPitch, sh.wave, sh.neon, tickEnd);
@@ -800,7 +800,7 @@ struct Voice
         {
             if (needsDrain())
             {
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
                 file.stop();
 #endif
                 draining = true;
@@ -1996,7 +1996,11 @@ struct Voice
                 held = lp[0] + (lp[1] - lp[0]) * clock;
                 const float vca = e[0] + e[3]; // e[3] stays 0 unless the envelope is held
                 e[3] = x[9] * ec[0] * (e[3] + x[10] * e[0]);
+#ifdef FOUNDRY_MPC
+                out[i] = f[2].lpProduct (held, vca) * level;
+#else
                 out[i] = f[2].lp (held * vca) * level;
+#endif
                 e[0] *= ec[0];
             }
             return e[0] + e[3] > silent && e[1] > silent;
@@ -2325,7 +2329,7 @@ struct Voice
         }
     }
 
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     WaveVoice file; // after everything the circuits use, so their fields keep their cache lines
 #endif
 };

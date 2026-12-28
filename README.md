@@ -1,5 +1,7 @@
 # hdslave Foundry
 
+**MPC 0.8.0** adds one WAV per drum and a kit-wide Overlap switch. Select a drum, press Minus twice and push the wheel to browse. The [MPC guide](docs/control-guides/mpc/README.md) covers layering, reversing and clearing files. The original knob banks stay in place. Kits without these changes retain their original sound and state format. Hardware testing is pending.
+
 **Current release 0.7.2** with SP-16 build 0.7.2-sp16.4. SP-16 build 0.8.0-sp16.3 is next: a drum can play a WAV file of your own, and the drums cost less to play. The released SP-16 build lets repeated hits on a drum ring together with Choke off. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
 
 > **Work in progress.**
@@ -478,6 +480,8 @@ the first 1% of Drive. In `random-13`, a voice starts inside that range. All nin
 and all 48 individual voice/model renders keep their previous hashes in this pass.
 
 ## Cost on MPC Sample
+
+For MPC 0.8.0, Callgrind counted 583,941 in `worst`, 101,474 in `typical` and 1,674 in `stopped` per 128-frame block. These instruction counts cover one second at 48 kHz (`tools/bench.sh 1`). A longer run can include a different mix of notes and rests. Timing on hardware remains unmeasured.
 
 Instructions a 128-frame block takes, from `tools/bench.sh` (callgrind, its default 4-second runs; the
 beat's per-block average depends on the run's length, so the duration is part of the figure):

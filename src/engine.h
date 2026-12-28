@@ -12,7 +12,7 @@
 #include "voice.h"
 
 #include <algorithm>
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
 #include <atomic>
 #endif
 #include <cmath>
@@ -47,7 +47,7 @@ struct Engine
     // Even at 1000 BPM a 1/64 roll has at most 31 overlapping groups
     // (88 ms of nudge/humanize + 7/8 of a half beat), plus 40 flam hits.
     static constexpr int queueSize = 320;
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     // Every drum has its own attack voice. Retriggers share a pool of decay voices.
     static constexpr int renderVoiceCount = 2 * voiceCount;
     static constexpr uint32_t tailMask = UINT32_MAX << voiceCount;
@@ -73,14 +73,14 @@ struct Engine
     double rate = 48000.0;
     int64_t now = 0;
 
-#ifdef FOUNDRY_NEON
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
     // Offset successive queue heads by one cache line to avoid a four-set
     // collision when simultaneous notes read all sixteen heads.
     alignas (32) Hit queue[voiceCount][queueSize + 1];
 #else
     Hit queue[voiceCount][queueSize];
 #endif
-#ifdef FOUNDRY_NEON
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
     // One bit per layer. Parameter edits are infrequent compared to
     // scanning the Link control of every voice on every note.
     static_assert (voiceCount <= 16);
@@ -95,7 +95,7 @@ struct Engine
     int64_t nextDue = INT64_MAX;
     uint32_t stoppedHits[voiceCount] {};
     NoteAddress origin, sounding[renderVoiceCount];
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     uint32_t soundingStrike[voiceCount] {};
     int64_t tailStarted[voiceCount] {};
 #endif
@@ -107,7 +107,7 @@ struct Engine
     }
     void hostChoke (NoteAddress target)
     {
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         const float limit = decayCoef (0.013f, (float) rate);
 #endif
         auto matches = [&] (NoteAddress source) {
@@ -134,7 +134,7 @@ struct Engine
                 if (!matches (queue[v][j].source)) queue[v][keep++] = queue[v][j];
             queued[v] = keep;
         }
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         for (unsigned mask = activeMask & tailMask; mask; mask &= mask - 1)
         {
             const int v = firstVoice (mask);
@@ -207,7 +207,7 @@ struct Engine
 #endif
         sh.rate = (float) rate;
         sh.invRate = (float) (1.0 / rate);
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         sh.wave.set ((float) rate);
 #endif
         reverb.prepare ((float) rate);
@@ -276,7 +276,7 @@ struct Engine
             sounding[i] = {};
             stoppedHits[i] = 0;
         }
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         // The tails go silent with `activeMask`. One that still names its file would hold up the drum's next one.
         for (int i = voiceCount; i < renderVoiceCount; ++i)
             voices[i].file.stop();
@@ -333,6 +333,8 @@ struct Engine
             if (((off >= V::slot0 && off < V::bendType) || (off >= V::slot8 && off < V::slot8 + 3))
                 && std::memcmp (&voices[v].p[off], &value, sizeof value))
                 voices[v].cachedModel = -1;
+#endif
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
             if (off == V::choke)
                 chokeGroup[v] = (uint8_t) value;
             if (off == V::link)
@@ -343,6 +345,8 @@ struct Engine
                 if ((unsigned) target < voiceCount && (unsigned) target != v)
                     layers[target] |= 1u << v;
             }
+#endif
+#ifdef FOUNDRY_NEON
             if (controlParam (voices[v], off))
             {
                 voices[v].controlMode = Voice::ctrlFull;
@@ -353,11 +357,11 @@ struct Engine
             voices[v].steadyControl = false;
             voices[v].p[off] = value;
 #endif
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
             if (activeMask & tailMask)
                 updateTailParam (v, off, value);
 #endif
-#ifdef FOUNDRY_NEON
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
             if (off >= V::prob && off <= V::nudge)
             {
                 const float* p = voices[v].p;
@@ -586,7 +590,7 @@ struct Engine
             softer = chance (v, beats, 2);
         }
         hitVoice (v, velocity, transpose, note, late, softer, audition);
-#ifdef FOUNDRY_NEON
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
         // Take the lowest bit first to preserve layer and mix order.
         for (unsigned mask = layers[v]; mask; mask &= mask - 1)
             hitVoice (__builtin_ctz (mask), velocity, transpose, note, late, softer, audition);
@@ -612,7 +616,7 @@ struct Engine
 
     void hitVoice (int v, float velocity, float transpose, uint32_t note, float late, float softer, bool audition = false)
     {
-#ifdef FOUNDRY_NEON
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
         // The linear, unhumanized path still counts stopped notes so
         // later probability and timing draws keep the same sequence.
         if ((plainHits & (1u << v)) && m[M::humanize] == 0.0f && m[M::velCurve] == 1.0f)
@@ -752,14 +756,14 @@ struct Engine
 
     int groupOf (int v) const
     {
-#ifdef FOUNDRY_NEON
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
         return chokeGroup[v];
 #else
         return (int) voices[v].p[V::choke];
 #endif
     }
 
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     [[gnu::noinline]] void updateTailParam (unsigned drum, unsigned offset, float value)
     {
         for (unsigned mask = activeMask & tailMask; mask; mask &= mask - 1)
@@ -828,19 +832,23 @@ struct Engine
             for (int u = 0; u < voiceCount; ++u)
                 if (u != v && ! ((firing >> u) & 1u) && groupOf (u) == group)
                     voices[u].choke();
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
             if (activeMask & tailMask)
                 chokeTails (v, group, firing);
 #endif
         }
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         // A flam or roll belonging to one trigger keeps its original articulation.
-        else if (voice.active && !voice.fading && !voice.draining && soundingStrike[v] != h.note)
+        else if (voice.active && !voice.fading && !voice.draining && soundingStrike[v] != h.note
+#ifdef FOUNDRY_MPC
+                 && m[M::overlap] != 0.0f
+#endif
+                )
             keepTail (v);
         soundingStrike[v] = h.note;
 #endif
         sounding[v] = h.source;
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
         voice.trigger (h.velocity, h.accent, h.transpose, sh, waves[v]);
 #else
         voice.trigger (h.velocity, h.accent, h.transpose, sh);
@@ -934,7 +942,7 @@ struct Engine
         }
     }
 
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
     // --- The drums' own files ---------------------------------------------------------------------------------------
     // The main thread reads a file and publishes it in `pending`. The audio thread installs it between blocks and puts
     // the one it replaces in `retired` once no voice reads it, for the main thread to free. Each side only exchanges
@@ -1356,7 +1364,7 @@ struct Engine
 
             if (v.index == scVoice)
                 for (int i = 0; i < n; ++i)
-#ifdef FOUNDRY_SP16
+#ifdef FOUNDRY_WAVES
                     key[i] = index < voiceCount ? buf[i] : key[i] + buf[i];
 #else
                     key[i] = buf[i];
@@ -1378,7 +1386,7 @@ struct Engine
         delay.process (dlyIn, mixL, mixR, revIn, n);
         reverb.process (revIn, mixL, mixR, n);
 #endif
-#ifdef FOUNDRY_NEON
+#if defined(FOUNDRY_NEON) || defined(FOUNDRY_MPC)
         // With only soft clipping left, test the chain once per span.
         if (!compOn && !switchLeft && !afxMode && !afxDrive && !gainFrames && clip == 1)
         {
