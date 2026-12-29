@@ -2,7 +2,7 @@
 
 **MPC 0.8.1** lets you preview a WAV before assigning it to a drum. Select the drum on PANEL, press **Minus** once from the first bank and push the wheel. Press **Plus** on a file to preview it, then **push** to load. The [MPC guide](docs/control-guides/mpc/README.md#layer-a-wav-on-a-drum) covers blending, replacing and clearing files. The kit-wide Overlap switch and original control order from 0.8.0 are unchanged. Hardware testing is pending.
 
-**Current release 0.7.2** with SP-16 build 0.7.2-sp16.4. The next SP-16 build, 0.8.0-sp16.4, lets each drum play a WAV file of your own and cuts the work of automating a kit. The released SP-16 build lets repeated hits on a drum ring together with Choke off. Studio 808 Alt, Studio 909 Alt and Studio 606 Alt join the original kits. Kick Punch, Snap Time and Asymmetry are neutral on older projects.
+**SP-16 0.8.0-sp16.4** lets each drum play a WAV file of your own and reduces the work of automating a kit. Repeated hits ring together with Choke off.
 
 > **Work in progress.**
 
@@ -34,7 +34,9 @@ The SP-16 build shares the voice engine, twelve kits, 709 parameter IDs and stat
 
 [Install, pad mapping and controls](docs/control-guides/sp16/README.md) · [Build and verify the SP-16 ZIP](#build-for-sp-16)
 
-**Downloads** · [SP-16 0.7.2-sp16.4](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/sp16-v0.7.2-sp16.4/Foundry-0.7.2-sp16.4-SP-16.zip) · [MPC Sample 0.7.3](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/v0.7.3/hdslave-Foundry-MPC-Sample-v0.7.3.zip)
+**Downloads** · [MPC Sample 0.8.1](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/v0.8.1/hdslave-Foundry-MPC-Sample-v0.8.1.zip) · [SP-16 0.8.0-sp16.4](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/sp16-v0.8.0-sp16.4/Foundry-0.8.0-sp16.4-SP-16.zip)
+
+**Desktop 0.7.3** · Mac [CLAP](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/desktop-v0.7.3/Foundry-0.7.3-macOS-universal-CLAP.zip) · Windows [CLAP](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/desktop-v0.7.3/Foundry-0.7.3-Windows-x64-CLAP.zip)
 
 ## Annotated control guides
 

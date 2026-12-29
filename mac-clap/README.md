@@ -1,5 +1,7 @@
 # hdslave Foundry — macOS (and Windows) Desktop CLAP Plug-in
 
+**Desktop 0.7.3** · Mac [CLAP](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/desktop-v0.7.3/Foundry-0.7.3-macOS-universal-CLAP.zip) · Windows [CLAP](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/desktop-v0.7.3/Foundry-0.7.3-Windows-x64-CLAP.zip)
+
 Separate desktop CLAP build of **hdslave Foundry** for **FL Studio** (2024+) and any other CLAP host on macOS (Apple Silicon / Intel) and Windows (x64).
 
 ![Foundry drum pads and voice controls during a drum pattern](assets/desktop-preview.webp)
