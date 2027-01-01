@@ -17,15 +17,21 @@ If the pads play the wrong drums, the track kept an older layout. That happens i
 
 In a version of DriftOS or DriftMix with step focus, open Foundry on the track or deck and tap **BD**.
 The step keys show the bass drum in red. Tap **SD** to see the snare in teal. A step with both drums lights
-in both views. Turning the selector works too. Selecting a drum leaves the pattern and playback alone.
+in both views. Turn the selector to change drums silently, even in **PLAY**. In **PLAY**, tapping a pad
+also auditions it. Changing the selection leaves the pattern alone.
 
 Tap a step key to add or remove just the selected drum. If the bass drum and snare share a step, removing the
 snare leaves the bass drum in place. **UNDO** reverses the tap. **SHIFT** plus a step key still copies or
 pastes the entire step.
 
+A step key toggles the whole drum. If several notes on a step play it, one tap removes them together.
+That includes repeated pad banks, alternate GM notes and pitches assigned to the drum by **Keys Voice**.
+To remove one pitch while keeping another, use the host’s note editor.
+
 Use **BAR** to see another bar. White marks the playing step. **PATTERN**, **SCENE** and length editing keep
 their own lights. The **AMBER** pad palette uses amber for all drums. Close Foundry to see all the notes on
-the track again. Older hosts continue to show the whole track.
+the track again. DriftOS 0.0.8 and DriftMix 0.1.1 show the whole track.
+Per-drum editing requires a newer host with step focus.
 
 The host supplies the sequence. Use the physical pads, MIDI or the host sequencer for recording. Auditions play inside Foundry without sending a note to the recorder. A drum rings out after note release unless its gate, choke group or the host cuts it.
 

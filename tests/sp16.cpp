@@ -1,4 +1,5 @@
 // Test the actual .clap with a small host. No link to the plug-in implementation.
+#include "../src/engine.h"
 #include "../src/params.h"
 #include "../src/sp16.h"
 #include "wav.h"
@@ -292,9 +293,35 @@ void stepFocus (const clap_plugin_factory* f)
             CHECK (matches (key) == mapped);
         }
     }
+    // Every mask must agree with the audio engine, even after remapping a
+    // selected drum without changing pads. Include GM 83/84 and the top bit.
+    auto engine = std::make_unique<Engine>();
+    for (int pad = 0; pad < voiceCount; ++pad)
+    {
+        h.tap (35+(pad%4)*69, 105+(3-pad/4)*51);
+        for (int keys = 0; keys <= voiceCount; ++keys)
+        {
+            h.set (M::keysVoice, keys);
+            for (bool gm : { false, true })
+            {
+                h.set (M::keyMap, gm);
+                CHECK (read() && part.key < 128 && matches (part.key));
+                for (int key = 0; key < 128; ++key)
+                {
+                    float pitch;
+                    CHECK (matches (key) == (engine->voiceOf (key, pitch, gm, keys) == padVoice[pad]));
+                }
+            }
+        }
+    }
+    h.set (M::keysVoice, 0);
     h.tap (104, 258); // snare
     CHECK (read() && part.key == 38 && matches (38) && matches (40) && !matches (37) && !matches (96));
     h.screen->on_close (h.p);
+    CHECK (!read());
+    h.legacy->on_open (h.p);
+    CHECK (read() && part.key == 38);
+    h.legacy->on_close (h.p);
     CHECK (!read());
 }
 
@@ -340,11 +367,17 @@ void selection (const clap_plugin_factory* f)
     // Changing focus while a kit is sounding must leave its sequence and tails intact.
     Host kit (f), reference (f);
     kit.legacy->on_open (kit.p);
+    const auto* focus = static_cast<const sixteen_plugin_step_focus_t*> (
+        kit.p->get_extension (kit.p, SIXTEEN_EXT_STEP_FOCUS));
+    CHECK (focus);
     for (Host* v : { &kit, &reference }) v->block (64, { note (43, 1), note (36, 2) });
     for (int i = 0; i < voiceCount; ++i)
     {
         const int x = 35+(i%4)*69, y = 105+(3-i/4)*51;
         CHECK (kit.legacy->touch (kit.p, 0, x, y) && kit.legacy->touch (kit.p, 2, x, y));
+        sixteen_step_focus_t part {};
+        part.struct_size = sizeof part;
+        CHECK (focus->get (kit.p, &part) && part.key == unsigned (36+i));
         kit.block();
         reference.block();
         CHECK (kit.keyPeak == reference.keyPeak);

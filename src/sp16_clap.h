@@ -2,8 +2,35 @@
 // and redraw request run on the host's main thread.
 #pragma once
 
-// Query the very same pad the editor shows. The sound engine's key map also covers GM aliases,
-// repeated banks and the chromatic Keys voice. Only the atomic parameter values cross threads.
+// Build all the step masks at compile time. The host can ask between any two pad
+// touches, including when the Key Map or Keys Voice just changed.
+struct StepKeys
+{
+    uint64_t bits[2] {};
+    constexpr void add (int key) { bits[key / 64] |= uint64_t (1) << (key % 64); }
+};
+
+struct StepMaps
+{
+    StepKeys banks[voiceCount], pads[voiceCount], gm[voiceCount], pitched, gmPitched;
+    constexpr StepMaps()
+    {
+        for (int key = 0; key < 128; ++key)
+        {
+            banks[padSlot (key)].add (key);
+            if (key >= 36 && key < 36 + voiceCount) pads[key - 36].add (key);
+            else pitched.add (key);
+            if (key >= 84) gmPitched.add (key);
+        }
+        for (int pad = 0; pad < voiceCount; ++pad)
+            for (int key : voiceSpecs[padVoice[pad]].gm)
+            {
+                if (key < 0) break;
+                gm[pad].add (key);
+            }
+    }
+};
+
 bool CLAP_ABI getStepFocus (const clap_plugin* plugin, sixteen_step_focus_t* out)
 {
     auto& p = of (plugin);
@@ -16,19 +43,15 @@ bool CLAP_ABI getStepFocus (const clap_plugin* plugin, sixteen_step_focus_t* out
     static constexpr unsigned colours[voiceCount] = { 0, 9, 4, 12, 2, 7, 14, 10, 3, 8, 13, 5, 11, 1, 6, 15 };
     out->colour = colours[p.editor.pad];
     out->key = gm ? voiceSpecs[voice].gm[0] : 36 + p.editor.pad;
-    auto& map = p.stepMap;
-    if (map.pad != p.editor.pad || map.gm != gm || map.keys != keys)
-    {
-        map = { p.editor.pad, keys, gm, {} };
-        for (int k = 0; k < 128; ++k)
-        {
-            float pitch;
-            if (p.engine.voiceOf (k, pitch, gm, keys) == voice)
-                map.bits[k / 64] |= uint64_t (1) << (k % 64);
-        }
-    }
-    out->keys[0] = map.bits[0];
-    out->keys[1] = map.bits[1];
+    static constexpr StepMaps maps {};
+    const auto pad = p.editor.pad;
+    const StepKeys* drum = &maps.banks[pad];
+    if (gm) drum = &maps.gm[pad];
+    else if (keys) drum = &maps.pads[pad];
+    const auto& extra = gm ? maps.gmPitched : maps.pitched;
+    const bool chromatic = keys == voice + 1;
+    for (int i = 0; i < 2; ++i)
+        out->keys[i] = drum->bits[i] | (chromatic ? extra.bits[i] : 0);
     return true;
 }
 const sixteen_plugin_step_focus_t stepFocus { sizeof (sixteen_plugin_step_focus_t), SIXTEEN_STEP_FOCUS_VERSION,
@@ -364,7 +387,8 @@ bool turn (const void* raw, int32_t delta)
         p.editor.notice = nullptr, ++p.files.version;
     if (p.files.open)
     {
-        p.files.moveBar (p.files.bar + delta);
+        const int limit = wavefile::Listing::most;
+        p.files.moveBar (p.files.bar + std::clamp (delta, -limit, limit));
         return true;
     }
     p.editor.select ((p.editor.pad + delta%voiceCount + voiceCount) % voiceCount);

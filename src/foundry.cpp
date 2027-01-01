@@ -83,13 +83,6 @@ struct Plugin
     const clap_host_params* hostParams = nullptr;
     const clap_host_state* hostState = nullptr;
     sp16::Editor editor;
-    // Last key map requested by the panel. Owned by this editor on the main thread.
-    struct StepMap
-    {
-        int pad = -1, keys = 0;
-        bool gm = false;
-        uint64_t bits[2] {};
-    } stepMap;
     sp16::Edits edits;
     sp16::WaveFiles files;
     std::atomic<bool> visible { false };

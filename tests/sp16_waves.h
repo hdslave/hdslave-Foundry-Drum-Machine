@@ -713,7 +713,8 @@ void wavePage (const clap_plugin_factory* f, Stick& stick, const std::string& di
     // Another drum gets a file of its own while the list is open.
     h.tap (600, 105);
     h.tap (110, 248);
-    CHECK (ui->selector_turn (p, 500) && ui->selector_push (p));
+    // Saturate the full selector range before adding it to a nonzero row.
+    CHECK (ui->selector_turn (p, INT32_MAX) && ui->selector_push (p));
     CHECK (fileOf (h, padVoice[1]) == "Samples/Pack/Hit 11.wav" && fileOf (h, wd) == "Samples/Pack/Hit 03.wav");
     // BACK goes up to Samples, then out of the list. CANCEL and the tabs leave it at once.
     h.tap (600, 105);

@@ -3,7 +3,8 @@
 **MPC 0.8.1** lets you preview a WAV before assigning it to a drum. Select the drum on PANEL, press **Minus** once from the first bank and push the wheel. Press **Plus** on a file to preview it, then **push** to load. The [MPC guide](docs/control-guides/mpc/README.md#layer-a-wav-on-a-drum) covers blending, replacing and clearing files. The kit-wide Overlap switch and original control order from 0.8.0 are unchanged. Hardware testing is pending.
 
 **SP-16 0.8.0-sp16.5** lets the step lights follow the drum you select on Foundry’s page in hosts with step focus.
-Each drum has its own colour. Close the page to see the whole kit again.
+[Tap a step key](docs/control-guides/sp16/README.md#follow-one-drum-on-the-step-keys) to add or remove that drum.
+Close the page to see the whole kit again. DriftOS 0.0.8 and DriftMix 0.1.1 retain the whole-track view.
 
 > **Work in progress.**
 
@@ -754,6 +755,7 @@ The ARMv7 binaries used for the comparisons have these SHA-256 digests.
 | `0.8.0-sp16.2` | `a5698abdeaca54fc989423a248a599f93fa8df57dd1aae6b40dea2ac66bb84e9` |
 | `0.8.0-sp16.3` | `744d35846252c7ae07bb14f0e888ff0568a7b716d2597bdc920defed14566f6c` |
 | `0.8.0-sp16.4` | `e7f52adf4186a4bc91000561d229812459437d3a13829db26a05035de326f5ca` |
+| `0.8.0-sp16.5` | `d411e0ee223ad7c11325577a1359d7dd5faae48b6f3fc2b5076eb0e21085c89d` |
 
 #### Independent drum tails in 0.7.2-sp16.4
 
