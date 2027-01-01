@@ -36,7 +36,7 @@ The SP-16 build shares the voice engine, twelve kits, 709 parameter IDs and stat
 
 [Install, pad mapping and controls](docs/control-guides/sp16/README.md) · [Build and verify the SP-16 ZIP](#build-for-sp-16)
 
-**Downloads** · [MPC Sample 0.8.1](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/v0.8.1/hdslave-Foundry-MPC-Sample-v0.8.1.zip) · [SP-16 0.8.0-sp16.4](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/sp16-v0.8.0-sp16.4/Foundry-0.8.0-sp16.4-SP-16.zip)
+**Downloads** · [MPC Sample 0.8.1](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/v0.8.1/hdslave-Foundry-MPC-Sample-v0.8.1.zip) · [SP-16 0.8.0-sp16.5](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/sp16-v0.8.0-sp16.5/Foundry-0.8.0-sp16.5-SP-16.zip)
 
 **Desktop 0.7.3** · Mac [CLAP](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/desktop-v0.7.3/Foundry-0.7.3-macOS-universal-CLAP.zip) · Windows [CLAP](https://github.com/hdslave/hdslave-Foundry-Drum-Machine/releases/download/desktop-v0.7.3/Foundry-0.7.3-Windows-x64-CLAP.zip)
 
@@ -878,6 +878,19 @@ The filtered 909 test sets **Flt Type** to **LP**, Drive to 60% and the LFO to T
 
 The stereo and side-chain hashes matched in all 151 comparisons. The cache model counted more misses with both effects
 returns moving. Physical SP-16 timing and listening remain pending.
+
+#### Drum selection in 0.8.0-sp16.5
+
+Foundry now builds the key sets at compile time. The ARM host test compares them with the engine across
+all 16 drums, both key maps, 17 Keys Voice settings and 128 notes. It also checks that changing drums
+during playback leaves the sounding kit alone.
+
+On Cortex-A9 QEMU, reading the selected drum after a pad change averaged 80 guest instructions, down
+from 1,598.5 in the first step-focus build (`e099716`). Repeated reads averaged 80, down from 87.
+The comparison selected each pad in both maps with Keys Voice off and queried it eight times.
+All 256 results matched. These counts cover only the host's query. Physical response time is unmeasured.
+
+#### SP-16 regression tests
 
 `make sp16-test` checks all 97 normal ARM renders and runs seven targeted checks with
 DriftOS's rounding and flush settings.
