@@ -506,7 +506,7 @@ instructions the A55 retires a cycle on this code; Melodee's plug-in load figure
 
 ## Build for SP-16
 
-Build `0.8.0-sp16.5` targets [sp16plugins 0.2](https://github.com/hdslave/sp16plugins) with both versions of the screen extension.
+Build `0.8.0-sp16.5` targets [sp16plugins 0.2](https://github.com/PimpMySP16/sp16plugins) with both versions of the screen extension.
 Use the GCC 11 SP-16 toolchain image with QEMU and the glibc 2.13 sysroot. The build tools use libpng for the artwork and
 FreeType (via `pkg-config`) for the bundled Barlow fonts. Both run during the build. The plug-in draws from packed glyphs,
 panel strips and dial samples in the binary. In an arm64 Linux container,
@@ -938,7 +938,7 @@ sample menu that LOAD opens. They also check that a first load can be retried wh
 damaged files. The ARMv7-A build keeps its 97 default-mode hashes in
 `tests/fingerprint-sp16.txt` and its 106 DriftOS hashes in `tests/fingerprint-sp16-driftos.txt`. The MPC has its own reference hashes. See [Audio checks](#audio-checks) for the changes in 0.7.1.
 
-For the independent [conformance checker](https://github.com/hdslave/sp16plugins/tree/main/conformance), mount that SDK at
+For the independent [conformance checker](https://github.com/PimpMySP16/sp16plugins/tree/main/conformance), mount that SDK at
 `/sdk` and this repository at `/work` in the toolchain container. Run from `/work` after making the ZIP.
 
 ```sh
