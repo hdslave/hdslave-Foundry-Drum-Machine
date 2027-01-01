@@ -13,6 +13,20 @@ Foundry is a 16-voice drum machine. Each pad has its own 808, 909 or 606 model. 
 
 If the pads play the wrong drums, the track kept an older layout. That happens in a project made with an earlier DriftOS, and on a track that held another plug-in first. Press **SHIFT + SCALE** to open SET SCALE and choose **DRUM MAP**. Tap **MAP** and pick **FOUNDRY PADS** if your DriftOS lists it. On any other version or host, choose **CHROMATIC**, set **AREA** to its centre and **ROOT NOTE** to MIDI **36** (two octaves below 60). Both give the layout [below](#pad-and-midi-layout).
 
+### Follow one drum on the step keys
+
+In a version of DriftOS or DriftMix with step focus, open Foundry on the track or deck and tap **BD**.
+The step keys show the bass drum in red. Tap **SD** to see the snare in teal. A step with both drums lights
+in both views. Turning the selector works too. Selecting a drum leaves the pattern and playback alone.
+
+Tap a step key to add or remove just the selected drum. If the bass drum and snare share a step, removing the
+snare leaves the bass drum in place. **UNDO** reverses the tap. **SHIFT** plus a step key still copies or
+pastes the entire step.
+
+Use **BAR** to see another bar. White marks the playing step. **PATTERN**, **SCENE** and length editing keep
+their own lights. The **AMBER** pad palette uses amber for all drums. Close Foundry to see all the notes on
+the track again. Older hosts continue to show the whole track.
+
 The host supplies the sequence. Use the physical pads, MIDI or the host sequencer for recording. Auditions play inside Foundry without sending a note to the recorder. A drum rings out after note release unless its gate, choke group or the host cuts it.
 
 On DriftOS, separate hits on a drum with Choke off can ring together. Foundry has sixteen drum voices and a shared pool of sixteen extra tails. Consecutive strokes within a flam or sub-step roll keep their original articulation.

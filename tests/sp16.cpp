@@ -6,6 +6,7 @@
 #include "sp16-art.h"
 #include <clap/clap.h>
 #include <sixteen/screen.h>
+#include <sixteen/step-focus.h>
 #include <sixteen/screen-v1.h>
 #include <algorithm>
 #include <array>
@@ -238,6 +239,64 @@ void openWaves (Host& h)
 }
 
 #include "sp16_waves.h"
+
+void stepFocus (const clap_plugin_factory* f)
+{
+    Host h (f);
+    const auto* focus = static_cast<const sixteen_plugin_step_focus_t*> (
+        h.p->get_extension (h.p, SIXTEEN_EXT_STEP_FOCUS));
+    CHECK (focus && focus->version == SIXTEEN_STEP_FOCUS_VERSION && focus->struct_size >= sizeof (*focus));
+    sixteen_step_focus_t part {};
+    part.struct_size = sizeof part;
+    auto read = [&] { return focus->get (h.p, &part); };
+    auto matches = [&] (int k) { return (part.keys[k/64] >> (k%64) & 1u) != 0; };
+    CHECK (!read());
+    h.screen->on_open (h.p, 780, 285);
+    CHECK (!focus->get (h.p, nullptr));
+    --part.struct_size;
+    CHECK (!read());
+    ++part.struct_size;
+    std::set<unsigned> colours;
+    for (int pad = 0; pad < voiceCount; ++pad)
+    {
+        h.tap (35+(pad%4)*69, 105+(3-pad/4)*51);
+        CHECK (read() && part.key == unsigned (36+pad));
+        CHECK (part.colour < 16 && colours.insert (part.colour).second);
+        for (int key = 0; key < 128; ++key) CHECK (matches (key) == (padSlot (key) == pad));
+        const auto first = part;
+        part.keys[0] = part.keys[1] = 0;
+        CHECK (read() && first.keys[0] == part.keys[0] && first.keys[1] == part.keys[1]);
+    }
+    CHECK (h.screen->selector_turn (h.p, 1) && read() && part.key == 36);
+    h.set (M::keysVoice, 1);
+    CHECK (read() && matches (36) && matches (60) && !matches (37));
+    h.set (M::keysVoice, 2);
+    CHECK (read() && matches (36) && !matches (60) && !matches (52));
+    h.set (M::keysVoice, 0);
+    CHECK (read() && matches (52));
+    h.set (M::keyMap, 1);
+    CHECK (read() && matches (36) && !matches (52));
+    for (int pad = 0; pad < voiceCount; ++pad)
+    {
+        h.tap (35+(pad%4)*69, 105+(3-pad/4)*51);
+        const auto& gm = voiceSpecs[padVoice[pad]].gm;
+        CHECK (read() && part.key == unsigned (gm[0]));
+        for (int key = 0; key < 128; ++key)
+        {
+            bool mapped = false;
+            for (const auto alias : gm)
+            {
+                if (alias < 0) break;
+                mapped |= alias == key;
+            }
+            CHECK (matches (key) == mapped);
+        }
+    }
+    h.tap (104, 258); // snare
+    CHECK (read() && part.key == 38 && matches (38) && matches (40) && !matches (37) && !matches (96));
+    h.screen->on_close (h.p);
+    CHECK (!read());
+}
 
 void selection (const clap_plugin_factory* f)
 {
@@ -864,6 +923,7 @@ int main (int argc, char** argv)
     resetHits (f);
     std::puts ("Stale screen edits, a tap at sleep and hits across a reset passed.");
     selection (f);
+    stepFocus (f);
     panel (f, argv[2]);
     performance (f, argv[2]);
     repaint (f, stick);

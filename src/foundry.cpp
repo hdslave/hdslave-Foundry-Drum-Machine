@@ -13,6 +13,7 @@
 #endif
 #ifdef FOUNDRY_SP16
 #include "ui/sp16_panel.h"
+#include <sixteen/step-focus.h>
 #endif
 
 #include <clap/clap.h>
@@ -82,6 +83,13 @@ struct Plugin
     const clap_host_params* hostParams = nullptr;
     const clap_host_state* hostState = nullptr;
     sp16::Editor editor;
+    // Last key map requested by the panel. Owned by this editor on the main thread.
+    struct StepMap
+    {
+        int pad = -1, keys = 0;
+        bool gm = false;
+        uint64_t bits[2] {};
+    } stepMap;
     sp16::Edits edits;
     sp16::WaveFiles files;
     std::atomic<bool> visible { false };
@@ -1118,6 +1126,7 @@ const void* pluginExtension (const clap_plugin*, const char* id)
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN) == 0) return &screen2;
     if (std::strcmp (id, SIXTEEN_EXT_SCREEN_V1) == 0) return &screen1;
     if (std::strcmp (id, SIXTEEN_EXT_SAMPLE_MENU) == 0) return &sampleMenu;
+    if (std::strcmp (id, SIXTEEN_EXT_STEP_FOCUS) == 0) return &stepFocus;
     if (std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS) == 0 || std::strcmp (id, CLAP_EXT_REMOTE_CONTROLS_COMPAT) == 0)
         return &remoteControls;
     if (std::strcmp (id, CLAP_EXT_TIMER_SUPPORT) == 0) return &timerSupport;

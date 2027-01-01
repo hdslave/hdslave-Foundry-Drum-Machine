@@ -2,6 +2,38 @@
 // and redraw request run on the host's main thread.
 #pragma once
 
+// Query the very same pad the editor shows. The sound engine's key map also covers GM aliases,
+// repeated banks and the chromatic Keys voice. Only the atomic parameter values cross threads.
+bool CLAP_ABI getStepFocus (const clap_plugin* plugin, sixteen_step_focus_t* out)
+{
+    auto& p = of (plugin);
+    if (!out || out->struct_size < sizeof (*out) || !p.visible.load (std::memory_order_acquire)) return false;
+    const auto value = [&] (clap_id id) { return p.values[paramIndex (id)].load (std::memory_order_relaxed); };
+    const bool gm = value (M::keyMap) >= 0.5f;
+    const int keys = (int) value (M::keysVoice);
+    const int voice = p.editor.voice();
+    // Space neighbouring drums apart in the host's sixteen-colour pad palette.
+    static constexpr unsigned colours[voiceCount] = { 0, 9, 4, 12, 2, 7, 14, 10, 3, 8, 13, 5, 11, 1, 6, 15 };
+    out->colour = colours[p.editor.pad];
+    out->key = gm ? voiceSpecs[voice].gm[0] : 36 + p.editor.pad;
+    auto& map = p.stepMap;
+    if (map.pad != p.editor.pad || map.gm != gm || map.keys != keys)
+    {
+        map = { p.editor.pad, keys, gm, {} };
+        for (int k = 0; k < 128; ++k)
+        {
+            float pitch;
+            if (p.engine.voiceOf (k, pitch, gm, keys) == voice)
+                map.bits[k / 64] |= uint64_t (1) << (k % 64);
+        }
+    }
+    out->keys[0] = map.bits[0];
+    out->keys[1] = map.bits[1];
+    return true;
+}
+const sixteen_plugin_step_focus_t stepFocus { sizeof (sixteen_plugin_step_focus_t), SIXTEEN_STEP_FOCUS_VERSION,
+                                              getStepFocus };
+
 void initEditor (Plugin& p)
 {
     auto ext = [&] (const char* id) { return p.host->get_extension (p.host, id); };
